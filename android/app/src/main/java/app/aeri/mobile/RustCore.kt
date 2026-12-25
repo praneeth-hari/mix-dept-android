@@ -1,0 +1,256 @@
+package app.aeri.mobile
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+
+data class Track(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String? = null,
+    val durationSec: Int? = null,
+    val thumbUrl: String = ""
+)
+
+data class Card(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val kind: String,
+    val thumbUrl: String
+)
+
+data class Shelf(
+    val title: String,
+    val tracks: List<Track>,
+    val cards: List<Card>
+)
+
+data class Chip(
+    val title: String,
+    val params: String
+)
+
+data class HomeData(
+    val chips: List<Chip>,
+    val shelves: List<Shelf>
+)
+
+data class BrowseData(
+    val title: String,
+    val subtitle: String,
+    val thumbUrl: String,
+    val tracks: List<Track>
+)
+
+data class StreamInfo(
+    val url: String,
+    val mimeType: String,
+    val itag: Int,
+    val bitrate: Long?,
+    val durationMs: Long,
+    val isHls: Boolean,
+    val userAgent: String
+)
+
+data class LyricLine(
+    val timeMs: Long,
+    val text: String
+)
+
+data class LyricsData(
+    val synced: Boolean,
+    val source: String,
+    val lines: List<LyricLine>
+)
+
+internal object RustJsonParser {
+    fun unwrap(raw: String): JSONObject {
+        val root = JSONObject(raw)
+        if (!root.optBoolean("ok", false)) {
+            throw RuntimeException(root.optString("error", "Unknown Rust error"))
+        }
+        return root
+    }
+
+    fun parseStreamInfo(d: JSONObject): StreamInfo = StreamInfo(
+        url = d.getString("url"),
+        mimeType = d.optString("mime_type", "audio/mp4"),
+        itag = d.optInt("itag", 140),
+        bitrate = if (d.isNull("bitrate")) null else d.optLong("bitrate"),
+        durationMs = d.optLong("duration_ms", 0L),
+        isHls = d.optBoolean("is_hls", false),
+        userAgent = d.optString("user_agent", "")
+    )
+}
+
+object RustCore {
+    init {
+        System.loadLibrary("aeri_core")
+        nativeInit()
+    }
+
+    external fun nativeInit()
+    external fun nativeSetCookie(cookie: String)
+    external fun nativeHome(params: String): String
+    external fun nativeSearch(query: String, filter: String): String
+    external fun nativeBrowse(browseId: String): String
+    external fun nativeRadio(videoId: String, playlistId: String): String
+    external fun nativeStreamUrl(videoId: String): String
+    external fun nativeLyrics(title: String, artist: String, album: String, durationSec: Int): String
+
+    private fun unwrap(raw: String): JSONObject = RustJsonParser.unwrap(raw)
+
+    private fun parseTrack(obj: JSONObject): Track = Track(
+        id = obj.getString("id"),
+        title = obj.getString("title"),
+        artist = obj.optString("artist", ""),
+        album = obj.optString("album", "").ifEmpty { null },
+        durationSec = if (obj.isNull("duration_sec")) null else obj.optInt("duration_sec"),
+        thumbUrl = obj.optString("thumb_url", "")
+    )
+
+    private fun parseCard(obj: JSONObject): Card = Card(
+        id = obj.getString("id"),
+        title = obj.getString("title"),
+        subtitle = obj.optString("subtitle", ""),
+        kind = obj.optString("kind", "playlist"),
+        thumbUrl = obj.optString("thumb_url", "")
+    )
+
+    private fun parseShelf(obj: JSONObject): Shelf {
+        val tracksArr = obj.optJSONArray("tracks")
+        val tracks = buildList {
+            if (tracksArr != null) {
+                for (i in 0 until tracksArr.length()) {
+                    add(parseTrack(tracksArr.getJSONObject(i)))
+                }
+            }
+        }
+        val cardsArr = obj.optJSONArray("cards")
+        val cards = buildList {
+            if (cardsArr != null) {
+                for (i in 0 until cardsArr.length()) {
+                    add(parseCard(cardsArr.getJSONObject(i)))
+                }
+            }
+        }
+        return Shelf(
+            title = obj.optString("title", ""),
+            tracks = tracks,
+            cards = cards
+        )
+    }
+
+    suspend fun home(params: String = ""): HomeData = withContext(Dispatchers.IO) {
+        val data = unwrap(nativeHome(params)).getJSONObject("data")
+        val chipsArr = data.optJSONArray("chips")
+        val chips = buildList {
+            if (chipsArr != null) {
+                for (i in 0 until chipsArr.length()) {
+                    val c = chipsArr.getJSONObject(i)
+                    add(Chip(c.getString("title"), c.getString("params")))
+                }
+            }
+        }
+        val shelvesArr = data.optJSONArray("shelves")
+        val shelves = buildList {
+            if (shelvesArr != null) {
+                for (i in 0 until shelvesArr.length()) {
+                    add(parseShelf(shelvesArr.getJSONObject(i)))
+                }
+            }
+        }
+        HomeData(chips, shelves)
+    }
+
+    suspend fun search(query: String, filter: String = ""): List<Shelf> = withContext(Dispatchers.IO) {
+        val arr = unwrap(nativeSearch(query, filter)).getJSONArray("data")
+        buildList {
+            for (i in 0 until arr.length()) {
+                add(parseShelf(arr.getJSONObject(i)))
+            }
+        }
+    }
+
+    suspend fun browse(browseId: String): BrowseData = withContext(Dispatchers.IO) {
+        val data = unwrap(nativeBrowse(browseId)).getJSONObject("data")
+        val arr = data.optJSONArray("tracks")
+        val tracks = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    add(parseTrack(arr.getJSONObject(i)))
+                }
+            }
+        }
+        BrowseData(
+            title = data.optString("title", ""),
+            subtitle = data.optString("subtitle", ""),
+            thumbUrl = data.optString("thumb_url", ""),
+            tracks = tracks
+        )
+    }
+
+    suspend fun radio(videoId: String, playlistId: String = ""): List<Track> = withContext(Dispatchers.IO) {
+        val arr = unwrap(nativeRadio(videoId, playlistId)).getJSONArray("data")
+        buildList {
+            for (i in 0 until arr.length()) {
+                add(parseTrack(arr.getJSONObject(i)))
+            }
+        }
+    }
+
+    private data class CachedStream(val info: StreamInfo, val fetchedAtMs: Long)
+    private val streamCache = ConcurrentHashMap<String, CachedStream>()
+    private const val STREAM_CACHE_TTL_MS = 15 * 60 * 1000L
+
+    fun invalidateStreamCache(videoId: String) {
+        streamCache.remove(videoId)
+    }
+
+    fun getCachedStream(videoId: String): StreamInfo? {
+        val now = System.currentTimeMillis()
+        return streamCache[videoId]?.takeIf { now - it.fetchedAtMs < STREAM_CACHE_TTL_MS }?.info
+    }
+
+    internal fun parseStreamInfo(d: JSONObject): StreamInfo = RustJsonParser.parseStreamInfo(d)
+
+    fun streamUrlBlocking(videoId: String): StreamInfo {
+        getCachedStream(videoId)?.let { return it }
+        val d = unwrap(nativeStreamUrl(videoId)).getJSONObject("data")
+        val info = parseStreamInfo(d)
+        streamCache[videoId] = CachedStream(info, System.currentTimeMillis())
+        return info
+    }
+
+    suspend fun streamUrl(videoId: String): StreamInfo = withContext(Dispatchers.IO) {
+        streamUrlBlocking(videoId)
+    }
+
+    suspend fun lyrics(track: Track): LyricsData = withContext(Dispatchers.IO) {
+        val d = unwrap(
+            nativeLyrics(
+                track.title,
+                track.artist,
+                track.album ?: "",
+                track.durationSec ?: 0
+            )
+        ).getJSONObject("data")
+        val arr = d.optJSONArray("lines")
+        val lines = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val l = arr.getJSONObject(i)
+                    add(LyricLine(l.optLong("time_ms", 0L), l.optString("text", "")))
+                }
+            }
+        }
+        LyricsData(
+            synced = d.optBoolean("synced", false),
+            source = d.optString("source", "LRCLib"),
+            lines = lines
+        )
+    }
+}
