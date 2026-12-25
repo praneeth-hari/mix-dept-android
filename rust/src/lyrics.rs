@@ -37,7 +37,7 @@ pub async fn fetch_lyrics(
 
     let resp = http
         .get(url)
-        .header("User-Agent", "AeriMobile/0.1 (https://github.com/grapedjuice/ytm-rs)")
+        .header("User-Agent", "MixDeptMobile/0.1 (https://github.com/praneeth-hari/mix-dept-android)")
         .timeout(Duration::from_secs(8))
         .send()
         .await?;
@@ -79,7 +79,7 @@ pub async fn fetch_lyrics(
 
     let list: Vec<Value> = http
         .get(search_url)
-        .header("User-Agent", "AeriMobile/0.1 (https://github.com/grapedjuice/ytm-rs)")
+        .header("User-Agent", "MixDeptMobile/0.1 (https://github.com/praneeth-hari/mix-dept-android)")
         .timeout(Duration::from_secs(8))
         .send()
         .await?

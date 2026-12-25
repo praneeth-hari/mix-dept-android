@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — MIX DEPT</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a href="./" class="brand"><span>MIX DEPT</span></a>
+      <nav class="nav-links">
+        <a href="./">Home</a>
+        <a href="https://github.com/praneeth-hari/mix-dept-android" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container" style="padding:48px 24px 72px; max-width:820px;">
+    <h1 style="font-size:2.2rem;margin-bottom:12px;">Privacy Policy</h1>
+    <p style="color:var(--muted);margin-bottom:28px;">Effective Date: December 25, 2026 • Applies to MIX DEPT Android (<code>app.aeri.mobile</code>)</p>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>1. Data Collection &amp; Analytics</h3>
+      <p>MIX DEPT does <strong>not</strong> include third-party advertising SDKs, telemetry, or behavioral analytics trackers. We do not operate a central server that collects your personal data.</p>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>2. YouTube Music Integration &amp; Session Cookies</h3>
+      <p>When you browse or stream online music, the app communicates directly from your device with YouTube / YouTube Music endpoints. If you optionally sign in via the in-app WebView, your session cookies are stored locally on your device encrypted using Android Keystore (<code>AES/GCM/NoPadding</code>) and excluded from Android cloud/device backups (<code>android:allowBackup="false"</code>). Signing out clears both encrypted storage and WebView cookies.</p>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>3. Lyrics Requests</h3>
+      <p>To display synchronized or plain lyrics, MIX DEPT sends track title, artist, album, and duration metadata to <code>lrclib.net</code>. No user identifiers are attached.</p>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>4. Optional AI Features &amp; User-Supplied API Keys</h3>
+      <p>If you choose to configure a Bring-Your-Own API key for AI playlist suggestions or lyrics translation, your API key is encrypted with Android Keystore on your device and sent only to the AI endpoint you specify when you trigger an AI request.</p>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>5. Listening History &amp; Local Storage</h3>
+      <p>Playlists, liked songs, search history, listening history, and statistics are stored strictly locally in your device's Room SQLite database and DataStore preferences. You can clear listening history, search history, or cached audio at any time in Settings.</p>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>6. Local Music Permissions</h3>
+      <p>If you grant <code>READ_MEDIA_AUDIO</code> (or <code>READ_EXTERNAL_STORAGE</code> on older Android versions), MIX DEPT scans device audio files via Android <code>MediaStore</code> solely to play your local music inside the app.</p>
+    </div>
+
+    <div class="notice">
+      <strong>Disclaimer:</strong> MIX DEPT is an independent open-source application and is not affiliated with, endorsed by, or connected to YouTube, Google, Spotify, or Apple Music.
+    </div>
+  </main>
+</body>
+</html>

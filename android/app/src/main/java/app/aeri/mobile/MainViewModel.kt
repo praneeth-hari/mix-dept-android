@@ -11,22 +11,50 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import app.aeri.mobile.audio.MediaCacheProvider
+import app.aeri.mobile.data.AppSettings
+import app.aeri.mobile.data.FollowedArtist
+import app.aeri.mobile.data.HistoryEntry
 import app.aeri.mobile.data.LibraryRepository
+import app.aeri.mobile.data.LocalMusicRepository
+import app.aeri.mobile.data.PlaylistCodec
+import app.aeri.mobile.data.PlaylistSummary
+import app.aeri.mobile.data.SavedAlbum
+import app.aeri.mobile.data.SecureCookieStore
+import app.aeri.mobile.data.SettingsDataStore
+import app.aeri.mobile.data.TrackFrequency
+import app.aeri.mobile.domain.AiTrackSuggestion
+import app.aeri.mobile.domain.ListeningStats
+import app.aeri.mobile.domain.OpenAiCompatibleProvider
+import app.aeri.mobile.domain.PersonalizedMix
+import app.aeri.mobile.domain.RecommendationEngine
+import app.aeri.mobile.domain.StatsCalculator
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+data class AiResolvedSuggestion(
+    val suggestion: AiTrackSuggestion,
+    val resolvedTrack: Track?
+)
+
 data class UiState(
     val home: HomeData? = null,
+    val explore: HomeData? = null,
     val selectedChipParams: String = "",
     val isLoadingHome: Boolean = false,
     val searchQuery: String = "",
     val searchFilter: String = "",
+    val searchSuggestions: List<String> = emptyList(),
+    val searchHistory: List<String> = emptyList(),
     val searchResults: List<Shelf> = emptyList(),
     val isSearching: Boolean = false,
     val browseData: BrowseData? = null,
+    val currentBrowseId: String? = null,
     val isLoadingBrowse: Boolean = false,
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
@@ -37,33 +65,145 @@ data class UiState(
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val sleepTimerRemainingSec: Int? = null,
+    val sleepAtEndOfTrack: Boolean = false,
     val lyrics: LyricsData? = null,
+    val translatedLyrics: List<String>? = null,
     val isLoadingLyrics: Boolean = false,
     val favorites: List<Track> = emptyList(),
+    val playlists: List<PlaylistSummary> = emptyList(),
+    val recentlyPlayed: List<HistoryEntry> = emptyList(),
+    val historyTimeline: List<HistoryEntry> = emptyList(),
+    val frequentlyPlayed: List<TrackFrequency> = emptyList(),
+    val savedAlbums: List<SavedAlbum> = emptyList(),
+    val followedArtists: List<FollowedArtist> = emptyList(),
+    val localTracks: List<Track> = emptyList(),
+    val hasLocalPermission: Boolean = false,
+    val stats: ListeningStats = ListeningStats(),
+    val personalizedMixes: List<PersonalizedMix> = emptyList(),
+    val discoveryBias: Float = 0.5f,
+    val settings: AppSettings = AppSettings(),
+    val aiKeyConfigured: Boolean = false,
+    val isAiLoading: Boolean = false,
+    val aiResults: List<AiResolvedSuggestion> = emptyList(),
+    val cacheUsageBytes: Long = 0L,
     val signedInCookie: String? = null,
     val errorMessage: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = LibraryRepository(application)
+    private val settingsStore = SettingsDataStore(application)
+    private val secureStore = SecureCookieStore(application)
+    val localMusicRepo = LocalMusicRepository(application)
+    private val aiProvider = OpenAiCompatibleProvider()
+
     private val _ui = MutableStateFlow(
-        UiState(signedInCookie = repository.getSessionCookie())
+        UiState(
+            signedInCookie = repository.getSessionCookie(),
+            aiKeyConfigured = !secureStore.getAiApiKey().isNullOrBlank(),
+            hasLocalPermission = localMusicRepo.hasPermission(),
+            cacheUsageBytes = MediaCacheProvider.getCacheUsageBytes(application)
+        )
     )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     private var controller: MediaController? = null
+    private var sleepJob: Job? = null
+    private var suggestionJob: Job? = null
+    private var lastLoggedTrack: Track? = null
+    private var lastLoggedPosMs: Long = 0L
 
     init {
         _ui.value.signedInCookie?.let { RustCore.nativeSetCookie(it) }
-        viewModelScope.launch {
-            repository.migrateLegacyFavoritesIfNeeded()
-            repository.favorites.collect { favs ->
-                _ui.value = _ui.value.copy(favorites = favs)
-            }
-        }
+        observeFlows()
         connectMediaController()
         loadHome()
+        loadExplore()
+        if (localMusicRepo.hasPermission()) {
+            scanLocalMusic()
+        }
         startProgressTicker()
+    }
+
+    private fun observeFlows() {
+        viewModelScope.launch {
+            repository.migrateLegacyFavoritesIfNeeded()
+        }
+        viewModelScope.launch {
+            repository.favorites.collect { favs ->
+                _ui.value = _ui.value.copy(favorites = favs)
+                recomputeMixes()
+            }
+        }
+        viewModelScope.launch {
+            repository.playlists.collect { pls ->
+                _ui.value = _ui.value.copy(playlists = pls)
+            }
+        }
+        viewModelScope.launch {
+            repository.recentlyPlayed.collect { rec ->
+                _ui.value = _ui.value.copy(recentlyPlayed = rec)
+                recomputeMixes()
+                refreshStats()
+            }
+        }
+        viewModelScope.launch {
+            repository.historyTimeline.collect { tl ->
+                _ui.value = _ui.value.copy(historyTimeline = tl)
+            }
+        }
+        viewModelScope.launch {
+            repository.frequentlyPlayed.collect { freq ->
+                _ui.value = _ui.value.copy(frequentlyPlayed = freq)
+                recomputeMixes()
+            }
+        }
+        viewModelScope.launch {
+            repository.searchHistory.collect { sh ->
+                _ui.value = _ui.value.copy(searchHistory = sh)
+            }
+        }
+        viewModelScope.launch {
+            repository.savedAlbums.collect { al ->
+                _ui.value = _ui.value.copy(savedAlbums = al)
+            }
+        }
+        viewModelScope.launch {
+            repository.followedArtists.collect { ar ->
+                _ui.value = _ui.value.copy(followedArtists = ar)
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.settings.collect { s ->
+                _ui.value = _ui.value.copy(settings = s)
+            }
+        }
+    }
+
+    private fun recomputeMixes() {
+        val st = _ui.value
+        val mixes = RecommendationEngine.buildPersonalizedMixes(
+            favorites = st.favorites,
+            frequentlyPlayed = st.frequentlyPlayed,
+            recentlyPlayed = st.recentlyPlayed.map { it.track },
+            discoveryBias = st.discoveryBias
+        )
+        _ui.value = _ui.value.copy(personalizedMixes = mixes)
+    }
+
+    fun refreshStats() {
+        viewModelScope.launch {
+            val hist = repository.getAllHistoryOnce()
+            val tracks = repository.getAllTracksOnce().associateBy { it.id }
+            val computed = StatsCalculator.computeStats(hist, tracks)
+            _ui.value = _ui.value.copy(stats = computed)
+        }
+    }
+
+    fun setDiscoveryBias(bias: Float) {
+        _ui.value = _ui.value.copy(discoveryBias = bias.coerceIn(0f, 1f))
+        recomputeMixes()
     }
 
     private fun connectMediaController() {
@@ -83,6 +223,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mc.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _ui.value = _ui.value.copy(isPlaying = isPlaying)
+                    if (!isPlaying) {
+                        flushCurrentPlayTime(mc.currentPosition)
+                    }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -93,6 +236,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    flushCurrentPlayTime(_ui.value.positionMs)
+
+                    if (_ui.value.sleepAtEndOfTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                        mc.pause()
+                        _ui.value = _ui.value.copy(sleepAtEndOfTrack = false)
+                    }
+
                     val idx = mc.currentMediaItemIndex
                     val queue = _ui.value.queue
                     val track = queue.getOrNull(idx) ?: mediaItem?.toTrack()
@@ -101,11 +251,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         queueIndex = idx,
                         positionMs = 0L,
                         durationMs = mc.duration.coerceAtLeast(0L),
-                        lyrics = null
+                        lyrics = null,
+                        translatedLyrics = null
                     )
+                    lastLoggedTrack = track
+                    lastLoggedPosMs = 0L
                     if (track != null) {
                         fetchLyrics(track)
                     }
+                    persistQueueSnapshot()
                 }
 
                 override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -126,13 +280,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }, ctx.mainExecutor)
     }
 
+    private fun flushCurrentPlayTime(currentPosMs: Long) {
+        val track = lastLoggedTrack ?: return
+        val delta = (currentPosMs - lastLoggedPosMs).coerceAtLeast(0L)
+        if (delta >= 5_000L) {
+            lastLoggedPosMs = currentPosMs
+            viewModelScope.launch {
+                repository.recordPlay(track, delta)
+            }
+        }
+    }
+
     private fun syncFromController(mc: MediaController) {
-        if (mc.mediaItemCount == 0) return
+        if (mc.mediaItemCount == 0) {
+            viewModelScope.launch {
+                val restored = repository.restoreQueueSnapshot()
+                if (restored != null) {
+                    val (tracks, idx, posMs) = restored
+                    _ui.value = _ui.value.copy(
+                        queue = tracks,
+                        queueIndex = idx,
+                        currentTrack = tracks.getOrNull(idx),
+                        positionMs = posMs
+                    )
+                    mc.setMediaItems(tracks.map { it.toMediaItem() }, idx, posMs)
+                    mc.prepare()
+                    tracks.getOrNull(idx)?.let { fetchLyrics(it) }
+                }
+            }
+            return
+        }
         val restoredQueue = (0 until mc.mediaItemCount).mapNotNull { i ->
             mc.getMediaItemAt(i).toTrack()
         }
         val idx = mc.currentMediaItemIndex.coerceIn(0, (restoredQueue.size - 1).coerceAtLeast(0))
         val current = restoredQueue.getOrNull(idx)
+        lastLoggedTrack = current
         _ui.value = _ui.value.copy(
             queue = restoredQueue,
             queueIndex = idx,
@@ -149,21 +332,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun persistQueueSnapshot() {
+        val st = _ui.value
+        val tracks = st.queue
+        val idx = st.queueIndex
+        val pos = st.positionMs
+        viewModelScope.launch {
+            repository.saveQueueSnapshot(tracks, idx, pos)
+        }
+    }
+
     private fun startProgressTicker() {
         viewModelScope.launch {
+            var tickCount = 0
             while (true) {
                 val mc = controller
                 if (mc != null && (mc.isPlaying || mc.playbackState == Player.STATE_BUFFERING)) {
+                    val pos = mc.currentPosition.coerceAtLeast(0L)
                     _ui.value = _ui.value.copy(
-                        positionMs = mc.currentPosition.coerceAtLeast(0L),
+                        positionMs = pos,
                         durationMs = mc.duration.coerceAtLeast(0L)
                     )
+                    if (tickCount % 20 == 0 && mc.isPlaying) {
+                        repository.updateCurrentQueuePosition(pos)
+                    }
                 }
+                tickCount += 1
                 delay(250)
             }
         }
     }
 
+    // --- Discovery ---
     fun loadHome(params: String = "") {
         viewModelScope.launch {
             _ui.value = _ui.value.copy(isLoadingHome = true, selectedChipParams = params, errorMessage = null)
@@ -176,14 +376,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun loadExplore() {
+        viewModelScope.launch {
+            try {
+                val data = RustCore.explore()
+                _ui.value = _ui.value.copy(explore = data)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun updateSearchInput(query: String) {
+        _ui.value = _ui.value.copy(searchQuery = query)
+        suggestionJob?.cancel()
+        if (query.isBlank()) {
+            _ui.value = _ui.value.copy(searchSuggestions = emptyList(), searchResults = emptyList())
+            return
+        }
+        suggestionJob = viewModelScope.launch {
+            delay(280)
+            try {
+                val sugs = RustCore.searchSuggestions(query)
+                _ui.value = _ui.value.copy(searchSuggestions = sugs)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun search(query: String, filter: String = _ui.value.searchFilter) {
-        _ui.value = _ui.value.copy(searchQuery = query, searchFilter = filter)
+        _ui.value = _ui.value.copy(searchQuery = query, searchFilter = filter, searchSuggestions = emptyList())
         if (query.isBlank()) {
             _ui.value = _ui.value.copy(searchResults = emptyList(), isSearching = false)
             return
         }
         viewModelScope.launch {
             _ui.value = _ui.value.copy(isSearching = true, errorMessage = null)
+            repository.recordSearch(query)
             try {
                 val res = RustCore.search(query, filter)
                 _ui.value = _ui.value.copy(searchResults = res, isSearching = false)
@@ -193,9 +421,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteSearchQuery(query: String) {
+        viewModelScope.launch { repository.deleteSearchQuery(query) }
+    }
+
+    fun clearSearchHistory() {
+        viewModelScope.launch { repository.clearSearchHistory() }
+    }
+
     fun openBrowse(browseId: String) {
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(isLoadingBrowse = true, errorMessage = null)
+            _ui.value = _ui.value.copy(isLoadingBrowse = true, currentBrowseId = browseId, errorMessage = null)
             try {
                 val data = RustCore.browse(browseId)
                 _ui.value = _ui.value.copy(browseData = data, isLoadingBrowse = false)
@@ -206,10 +442,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeBrowse() {
-        _ui.value = _ui.value.copy(browseData = null)
+        _ui.value = _ui.value.copy(browseData = null, currentBrowseId = null)
     }
 
-    fun playTrack(track: Track, contextQueue: List<Track>? = null) {
+    fun startPlaylistRadio(playlistId: String, seedTrack: Track? = null) {
+        val vid = seedTrack?.id ?: ""
+        viewModelScope.launch {
+            try {
+                val tracks = RustCore.radio(vid, playlistId)
+                if (tracks.isNotEmpty()) {
+                    playTrack(tracks.first(), tracks)
+                }
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(errorMessage = "Radio failed: ${e.message}")
+            }
+        }
+    }
+
+    // --- Playback & Queue ---
+    fun playTrack(track: Track, contextQueue: List<Track>? = null, shuffle: Boolean = false) {
+        flushCurrentPlayTime(_ui.value.positionMs)
         val queue = contextQueue?.takeIf { it.isNotEmpty() } ?: listOf(track)
         val idx = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         val mc = controller
@@ -224,10 +476,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isBuffering = true,
             positionMs = 0L,
             lyrics = null,
+            translatedLyrics = null,
             errorMessage = null
         )
+        lastLoggedTrack = track
+        lastLoggedPosMs = 0L
 
         if (mc != null) {
+            mc.shuffleModeEnabled = shuffle
             if (sameQueue && mc.mediaItemCount == queue.size) {
                 mc.seekTo(idx, 0L)
                 mc.prepare()
@@ -240,9 +496,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         fetchLyrics(track)
+        persistQueueSnapshot()
 
-        // Populate radio if queue only has 1 item
-        if (queue.size == 1) {
+        if (queue.size == 1 && !track.isLocal) {
             viewModelScope.launch {
                 try {
                     val radioTracks = RustCore.radio(track.id).filter { it.id != track.id }
@@ -250,11 +506,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val merged = listOf(track) + radioTracks
                         _ui.value = _ui.value.copy(queue = merged, queueIndex = 0)
                         controller?.addMediaItems(radioTracks.map { it.toMediaItem() })
+                        persistQueueSnapshot()
                     }
                 } catch (_: Exception) {
                 }
             }
         }
+    }
+
+    fun playNext(track: Track) {
+        val mc = controller
+        val cur = _ui.value.queue.toMutableList()
+        if (cur.isEmpty()) {
+            playTrack(track)
+            return
+        }
+        val insertIdx = (_ui.value.queueIndex + 1).coerceIn(0, cur.size)
+        cur.add(insertIdx, track)
+        _ui.value = _ui.value.copy(queue = cur)
+        mc?.addMediaItem(insertIdx, track.toMediaItem())
+        persistQueueSnapshot()
+    }
+
+    fun addToQueue(track: Track) {
+        val mc = controller
+        val cur = _ui.value.queue.toMutableList()
+        if (cur.isEmpty()) {
+            playTrack(track)
+            return
+        }
+        cur.add(track)
+        _ui.value = _ui.value.copy(queue = cur)
+        mc?.addMediaItem(track.toMediaItem())
+        persistQueueSnapshot()
+    }
+
+    fun addAllToQueue(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val mc = controller
+        val cur = _ui.value.queue.toMutableList()
+        if (cur.isEmpty()) {
+            playTrack(tracks.first(), tracks)
+            return
+        }
+        cur.addAll(tracks)
+        _ui.value = _ui.value.copy(queue = cur)
+        mc?.addMediaItems(tracks.map { it.toMediaItem() })
+        persistQueueSnapshot()
+    }
+
+    fun removeFromQueue(index: Int) {
+        val cur = _ui.value.queue.toMutableList()
+        if (index !in cur.indices || index == _ui.value.queueIndex) return
+        cur.removeAt(index)
+        val newIdx = if (index < _ui.value.queueIndex) _ui.value.queueIndex - 1 else _ui.value.queueIndex
+        _ui.value = _ui.value.copy(queue = cur, queueIndex = newIdx)
+        controller?.removeMediaItem(index)
+        persistQueueSnapshot()
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val cur = _ui.value.queue.toMutableList()
+        if (fromIndex !in cur.indices || toIndex !in cur.indices || fromIndex == toIndex) return
+        val item = cur.removeAt(fromIndex)
+        cur.add(toIndex, item)
+        val curIdx = _ui.value.queueIndex
+        val newIdx = when {
+            curIdx == fromIndex -> toIndex
+            fromIndex < curIdx && toIndex >= curIdx -> curIdx - 1
+            fromIndex > curIdx && toIndex <= curIdx -> curIdx + 1
+            else -> curIdx
+        }
+        _ui.value = _ui.value.copy(queue = cur, queueIndex = newIdx)
+        controller?.moveMediaItem(fromIndex, toIndex)
+        persistQueueSnapshot()
+    }
+
+    fun clearQueue() {
+        val cur = _ui.value.currentTrack ?: return
+        _ui.value = _ui.value.copy(queue = listOf(cur), queueIndex = 0)
+        val mc = controller
+        if (mc != null && mc.mediaItemCount > 1) {
+            val idx = mc.currentMediaItemIndex
+            for (i in mc.mediaItemCount - 1 downTo 0) {
+                if (i != idx) mc.removeMediaItem(i)
+            }
+        }
+        persistQueueSnapshot()
     }
 
     private fun fetchLyrics(track: Track) {
@@ -267,6 +605,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (_: Exception) {
                 _ui.value = _ui.value.copy(isLoadingLyrics = false)
+            }
+        }
+    }
+
+    fun manualSearchLyrics(title: String, artist: String) {
+        val cur = _ui.value.currentTrack ?: return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(isLoadingLyrics = true, translatedLyrics = null)
+            try {
+                val lyr = RustCore.lyrics(cur.copy(title = title, artist = artist, album = null))
+                _ui.value = _ui.value.copy(lyrics = lyr, isLoadingLyrics = false)
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(isLoadingLyrics = false, errorMessage = "Lyrics not found: ${e.message}")
+            }
+        }
+    }
+
+    fun translateCurrentLyrics(targetLanguage: String = "English") {
+        val lyr = _ui.value.lyrics ?: return
+        val key = secureStore.getAiApiKey().orEmpty()
+        if (key.isBlank()) {
+            _ui.value = _ui.value.copy(errorMessage = "Configure an AI API key in Settings to translate lyrics")
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(isAiLoading = true)
+            val s = _ui.value.settings
+            aiProvider.translateLyrics(
+                lines = lyr.lines.map { it.text },
+                targetLanguage = targetLanguage,
+                endpoint = s.aiEndpoint,
+                apiKey = key,
+                model = s.aiModel
+            ).onSuccess { translated ->
+                _ui.value = _ui.value.copy(translatedLyrics = translated, isAiLoading = false)
+            }.onFailure { err ->
+                _ui.value = _ui.value.copy(isAiLoading = false, errorMessage = err.message)
             }
         }
     }
@@ -313,14 +688,189 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun isFavorite(trackId: String): Boolean = _ui.value.favorites.any { it.id == trackId }
-
-    fun toggleFavorite(track: Track) {
-        viewModelScope.launch {
-            repository.toggleFavorite(track)
+    // --- Sleep Timer ---
+    fun startSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        _ui.value = _ui.value.copy(sleepAtEndOfTrack = false, sleepTimerRemainingSec = minutes * 60)
+        sleepJob = viewModelScope.launch {
+            var rem = minutes * 60
+            while (rem > 0) {
+                delay(1000)
+                rem -= 1
+                _ui.value = _ui.value.copy(sleepTimerRemainingSec = rem)
+            }
+            controller?.pause()
+            _ui.value = _ui.value.copy(sleepTimerRemainingSec = null)
         }
     }
 
+    fun toggleEndOfTrackSleepTimer() {
+        sleepJob?.cancel()
+        _ui.value = _ui.value.copy(
+            sleepTimerRemainingSec = null,
+            sleepAtEndOfTrack = !_ui.value.sleepAtEndOfTrack
+        )
+    }
+
+    fun cancelSleepTimer() {
+        sleepJob?.cancel()
+        _ui.value = _ui.value.copy(sleepTimerRemainingSec = null, sleepAtEndOfTrack = false)
+    }
+
+    // --- Library & Playlists ---
+    fun isFavorite(trackId: String): Boolean = _ui.value.favorites.any { it.id == trackId }
+
+    fun toggleFavorite(track: Track) {
+        viewModelScope.launch { repository.toggleFavorite(track) }
+    }
+
+    fun bulkRemoveFavorites(trackIds: List<String>) {
+        viewModelScope.launch { repository.bulkRemoveFavorites(trackIds) }
+    }
+
+    fun observePlaylist(id: Long) = repository.observePlaylist(id)
+    fun observePlaylistTracks(id: Long): Flow<List<Track>> = repository.observePlaylistTracks(id)
+
+    fun createPlaylist(name: String, description: String = "", initialTracks: List<Track> = emptyList()) {
+        viewModelScope.launch {
+            val id = repository.createPlaylist(name, description)
+            if (initialTracks.isNotEmpty()) {
+                repository.addTracksToPlaylist(id, initialTracks)
+            }
+        }
+    }
+
+    fun updatePlaylist(id: Long, name: String, description: String, customArtUri: String?) {
+        viewModelScope.launch { repository.updatePlaylist(id, name, description, customArtUri) }
+    }
+
+    fun deletePlaylist(id: Long) {
+        viewModelScope.launch { repository.deletePlaylist(id) }
+    }
+
+    fun addTrackToPlaylist(playlistId: Long, track: Track) {
+        viewModelScope.launch { repository.addTrackToPlaylist(playlistId, track) }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: Long, trackId: String) {
+        viewModelScope.launch { repository.removeTrackFromPlaylist(playlistId, trackId) }
+    }
+
+    fun movePlaylistTrack(playlistId: Long, tracks: List<Track>, fromIndex: Int, toIndex: Int) {
+        if (fromIndex !in tracks.indices || toIndex !in tracks.indices) return
+        val mutable = tracks.toMutableList()
+        val item = mutable.removeAt(fromIndex)
+        mutable.add(toIndex, item)
+        viewModelScope.launch {
+            repository.reorderPlaylist(playlistId, mutable.map { it.id })
+        }
+    }
+
+    fun duplicatePlaylist(playlistId: Long, newName: String) {
+        viewModelScope.launch { repository.duplicatePlaylist(playlistId, newName) }
+    }
+
+    fun importPlaylist(raw: String) {
+        viewModelScope.launch {
+            try {
+                repository.importPlaylist(raw)
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(errorMessage = "Import failed: ${e.message}")
+            }
+        }
+    }
+
+    fun exportPlaylistM3u8(name: String, tracks: List<Track>): String =
+        PlaylistCodec.exportM3u8(name, tracks)
+
+    fun toggleSaveAlbum(id: String, title: String, artist: String, thumbUrl: String) {
+        val saved = _ui.value.savedAlbums.any { it.id == id }
+        viewModelScope.launch { repository.toggleSaveAlbum(id, title, artist, thumbUrl, saved) }
+    }
+
+    fun toggleFollowArtist(id: String, name: String, thumbUrl: String) {
+        val followed = _ui.value.followedArtists.any { it.id == id }
+        viewModelScope.launch { repository.toggleFollowArtist(id, name, thumbUrl, followed) }
+    }
+
+    fun clearListeningHistory() {
+        viewModelScope.launch { repository.clearListeningHistory() }
+    }
+
+    // --- Local Music ---
+    fun scanLocalMusic() {
+        viewModelScope.launch {
+            val perm = localMusicRepo.hasPermission()
+            val tracks = if (perm) localMusicRepo.scanLocalTracks() else emptyList()
+            _ui.value = _ui.value.copy(hasLocalPermission = perm, localTracks = tracks)
+        }
+    }
+
+    // --- AI Assistant ---
+    fun saveAiConfig(endpoint: String, model: String, apiKey: String) {
+        if (apiKey.isNotBlank()) {
+            secureStore.saveAiApiKey(apiKey)
+        }
+        viewModelScope.launch {
+            settingsStore.update {
+                it.setAiEndpoint(endpoint)
+                it.setAiModel(model)
+            }
+            _ui.value = _ui.value.copy(aiKeyConfigured = !secureStore.getAiApiKey().isNullOrBlank())
+        }
+    }
+
+    fun clearAiKey() {
+        secureStore.saveAiApiKey("")
+        _ui.value = _ui.value.copy(aiKeyConfigured = false, aiResults = emptyList())
+    }
+
+    fun askAiAssistant(prompt: String) {
+        val key = secureStore.getAiApiKey().orEmpty()
+        if (key.isBlank()) {
+            _ui.value = _ui.value.copy(errorMessage = "Configure an AI API key in Settings first")
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(isAiLoading = true, errorMessage = null)
+            val recentArtists = _ui.value.recentlyPlayed.map { it.track.artist }.distinct()
+            val s = _ui.value.settings
+            aiProvider.suggestTracks(prompt, recentArtists, s.aiEndpoint, key, s.aiModel)
+                .onSuccess { suggestions ->
+                    val resolved = suggestions.map { sug ->
+                        val track = try {
+                            RustCore.search("${sug.title} ${sug.artist}", "songs")
+                                .firstOrNull()?.tracks?.firstOrNull()
+                        } catch (_: Exception) {
+                            null
+                        }
+                        AiResolvedSuggestion(sug, track)
+                    }
+                    _ui.value = _ui.value.copy(aiResults = resolved, isAiLoading = false)
+                }
+                .onFailure { err ->
+                    _ui.value = _ui.value.copy(isAiLoading = false, errorMessage = "AI error: ${err.message}")
+                }
+        }
+    }
+
+    // --- Settings & Cache ---
+    fun updateSettings(block: suspend (SettingsDataStore.MutableSettings) -> Unit) {
+        viewModelScope.launch { settingsStore.update(block) }
+    }
+
+    fun clearMediaCache() {
+        MediaCacheProvider.clearCache(getApplication())
+        _ui.value = _ui.value.copy(cacheUsageBytes = 0L)
+    }
+
+    fun refreshCacheUsage() {
+        _ui.value = _ui.value.copy(
+            cacheUsageBytes = MediaCacheProvider.getCacheUsageBytes(getApplication())
+        )
+    }
+
+    // --- Account ---
     fun saveCookie(cookie: String) {
         repository.saveSessionCookie(cookie)
         RustCore.nativeSetCookie(cookie)
@@ -340,11 +890,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        flushCurrentPlayTime(_ui.value.positionMs)
+        sleepJob?.cancel()
+        suggestionJob?.cancel()
         controller?.release()
         super.onCleared()
     }
 
     private fun Track.toMediaItem(): MediaItem {
+        val uri = if (isLocal && !localUri.isNullOrBlank()) Uri.parse(localUri) else PlaybackService.trackUri(id)
         val metadata = MediaMetadata.Builder()
             .setTitle(title)
             .setArtist(artist)
@@ -358,7 +912,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         return MediaItem.Builder()
             .setMediaId(id)
-            .setUri(PlaybackService.trackUri(id))
+            .setUri(uri)
             .setMediaMetadata(metadata)
             .build()
     }
@@ -366,12 +920,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun MediaItem.toTrack(): Track? {
         val id = mediaId.ifEmpty { return null }
         val md = mediaMetadata
+        val uri = localConfiguration?.uri
+        val isLocal = uri != null && uri.scheme == "content"
         return Track(
             id = id,
             title = md.title?.toString() ?: "Unknown",
             artist = md.artist?.toString() ?: "",
             album = md.albumTitle?.toString(),
-            thumbUrl = md.artworkUri?.toString() ?: ""
+            thumbUrl = md.artworkUri?.toString() ?: "",
+            isLocal = isLocal,
+            localUri = if (isLocal) uri.toString() else null
         )
     }
 }

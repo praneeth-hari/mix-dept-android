@@ -11,7 +11,9 @@ data class Track(
     val artist: String,
     val album: String? = null,
     val durationSec: Int? = null,
-    val thumbUrl: String = ""
+    val thumbUrl: String = "",
+    val isLocal: Boolean = false,
+    val localUri: String? = null
 )
 
 data class Card(
@@ -42,7 +44,9 @@ data class BrowseData(
     val title: String,
     val subtitle: String,
     val thumbUrl: String,
-    val tracks: List<Track>
+    val tracks: List<Track>,
+    val shelves: List<Shelf> = emptyList(),
+    val radioPlaylistId: String? = null
 )
 
 data class StreamInfo(
@@ -51,6 +55,7 @@ data class StreamInfo(
     val itag: Int,
     val bitrate: Long?,
     val durationMs: Long,
+    val loudnessDb: Float? = null,
     val isHls: Boolean,
     val userAgent: String
 )
@@ -81,6 +86,7 @@ internal object RustJsonParser {
         itag = d.optInt("itag", 140),
         bitrate = if (d.isNull("bitrate")) null else d.optLong("bitrate"),
         durationMs = d.optLong("duration_ms", 0L),
+        loudnessDb = if (d.isNull("loudness_db")) null else d.optDouble("loudness_db").toFloat(),
         isHls = d.optBoolean("is_hls", false),
         userAgent = d.optString("user_agent", "")
     )
@@ -95,10 +101,13 @@ object RustCore {
     external fun nativeInit()
     external fun nativeSetCookie(cookie: String)
     external fun nativeHome(params: String): String
+    external fun nativeExplore(): String
     external fun nativeSearch(query: String, filter: String): String
+    external fun nativeSearchSuggestions(query: String): String
     external fun nativeBrowse(browseId: String): String
     external fun nativeRadio(videoId: String, playlistId: String): String
     external fun nativeStreamUrl(videoId: String): String
+    external fun nativeStreamUrlWithQuality(videoId: String, quality: String): String
     external fun nativeLyrics(title: String, artist: String, album: String, durationSec: Int): String
 
     private fun unwrap(raw: String): JSONObject = RustJsonParser.unwrap(raw)
@@ -166,6 +175,39 @@ object RustCore {
         HomeData(chips, shelves)
     }
 
+    suspend fun explore(): HomeData = withContext(Dispatchers.IO) {
+        val data = unwrap(nativeExplore()).getJSONObject("data")
+        val chipsArr = data.optJSONArray("chips")
+        val chips = buildList {
+            if (chipsArr != null) {
+                for (i in 0 until chipsArr.length()) {
+                    val c = chipsArr.getJSONObject(i)
+                    add(Chip(c.getString("title"), c.getString("params")))
+                }
+            }
+        }
+        val shelvesArr = data.optJSONArray("shelves")
+        val shelves = buildList {
+            if (shelvesArr != null) {
+                for (i in 0 until shelvesArr.length()) {
+                    add(parseShelf(shelvesArr.getJSONObject(i)))
+                }
+            }
+        }
+        HomeData(chips, shelves)
+    }
+
+    suspend fun searchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext emptyList()
+        val arr = unwrap(nativeSearchSuggestions(query)).getJSONArray("data")
+        buildList {
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "")
+                if (s.isNotBlank()) add(s)
+            }
+        }
+    }
+
     suspend fun search(query: String, filter: String = ""): List<Shelf> = withContext(Dispatchers.IO) {
         val arr = unwrap(nativeSearch(query, filter)).getJSONArray("data")
         buildList {
@@ -185,11 +227,22 @@ object RustCore {
                 }
             }
         }
+        val shelvesArr = data.optJSONArray("shelves")
+        val shelves = buildList {
+            if (shelvesArr != null) {
+                for (i in 0 until shelvesArr.length()) {
+                    add(parseShelf(shelvesArr.getJSONObject(i)))
+                }
+            }
+        }
+        val radioPid = data.optString("radio_playlist_id", "").ifEmpty { null }
         BrowseData(
             title = data.optString("title", ""),
             subtitle = data.optString("subtitle", ""),
             thumbUrl = data.optString("thumb_url", ""),
-            tracks = tracks
+            tracks = tracks,
+            shelves = shelves,
+            radioPlaylistId = radioPid
         )
     }
 
@@ -217,10 +270,16 @@ object RustCore {
 
     internal fun parseStreamInfo(d: JSONObject): StreamInfo = RustJsonParser.parseStreamInfo(d)
 
-    fun streamUrlBlocking(videoId: String): StreamInfo {
-        getCachedStream(videoId)?.let { return it }
-        val d = unwrap(nativeStreamUrl(videoId)).getJSONObject("data")
+    @Volatile
+    var preferredQuality: String = "auto"
+
+    fun streamUrlBlocking(videoId: String, quality: String = preferredQuality): StreamInfo {
+        val cacheKey = "$videoId:$quality"
+        getCachedStream(cacheKey)?.let { return it }
+        val raw = if (quality == "auto") nativeStreamUrl(videoId) else nativeStreamUrlWithQuality(videoId, quality)
+        val d = unwrap(raw).getJSONObject("data")
         val info = parseStreamInfo(d)
+        streamCache[cacheKey] = CachedStream(info, System.currentTimeMillis())
         streamCache[videoId] = CachedStream(info, System.currentTimeMillis())
         return info
     }

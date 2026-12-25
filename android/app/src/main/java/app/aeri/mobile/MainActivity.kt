@@ -2,9 +2,13 @@ package app.aeri.mobile
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -19,8 +23,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,9 +34,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,155 +46,196 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.media3.common.Player
+import app.aeri.mobile.ui.*
 import coil.compose.AsyncImage
 
-private val AeriRed = Color(0xFFFF4E45)
-private val DarkBg = Color(0xFF0D0D0F)
-private val SurfaceCard = Color(0xFF1A1A1F)
-
 class MainActivity : ComponentActivity() {
+    private var pendingDeepLink by mutableStateOf<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        pendingDeepLink = intent?.data
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = AeriRed,
-                    background = DarkBg,
-                    surface = SurfaceCard,
-                    onBackground = Color.White,
-                    onSurface = Color.White
-                )
-            ) {
-                AeriApp()
+            val vm: MainViewModel = viewModel()
+            val state by vm.ui.collectAsState()
+            val accent = rememberDominantColor(
+                state.currentTrack?.thumbUrl,
+                state.settings.albumArtTint,
+                AeriRed
+            )
+            AeriTheme(settings = state.settings, accentOverride = accent) {
+                AeriApp(vm = vm, deepLink = pendingDeepLink, onConsumeDeepLink = { pendingDeepLink = null })
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        pendingDeepLink = intent.data
     }
 }
 
 @Composable
-fun AeriApp(vm: MainViewModel = viewModel()) {
+fun AeriApp(
+    vm: MainViewModel,
+    deepLink: Uri? = null,
+    onConsumeDeepLink: () -> Unit = {}
+) {
     val state by vm.ui.collectAsState()
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember { mutableIntStateOf(0) } // 0=Home, 1=Explore, 2=Search, 3=Library
     var showNowPlaying by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showStats by remember { mutableStateOf(false) }
+    var showAiAssistant by remember { mutableStateOf(false) }
     var showSignInWebView by remember { mutableStateOf(false) }
+    var contextMenuTrack by remember { mutableStateOf<Track?>(null) }
+    var addToPlaylistTrack by remember { mutableStateOf<Track?>(null) }
 
     val context = LocalContext.current
-    val notifLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val localPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) vm.scanLocalMusic()
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }
 
+    LaunchedEffect(deepLink) {
+        val uri = deepLink ?: return@LaunchedEffect
+        when (val target = DeepLinkParser.parse(uri.toString())) {
+            is DeepLinkTarget.OpenSearch -> { tab = 2; vm.closeBrowse() }
+            is DeepLinkTarget.OpenLibrary -> { tab = 3; vm.closeBrowse() }
+            is DeepLinkTarget.PlayTrack -> {
+                vm.playTrack(Track(id = target.videoId, title = "Shared Track", artist = ""))
+            }
+            is DeepLinkTarget.OpenBrowse -> {
+                vm.openBrowse(target.browseId)
+            }
+            null -> {}
+        }
+        onConsumeDeepLink()
+    }
+
     Scaffold(
-        containerColor = DarkBg,
+        containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            Column {
-                state.currentTrack?.let { track ->
-                    MiniPlayerBar(
-                        track = track,
-                        isPlaying = state.isPlaying,
-                        isBuffering = state.isBuffering,
-                        positionMs = state.positionMs,
-                        durationMs = state.durationMs,
-                        onTogglePlay = { vm.togglePlayPause() },
-                        onNext = { vm.skipNext() },
-                        onClick = { showNowPlaying = true }
-                    )
-                }
-                NavigationBar(containerColor = Color(0xFF141418)) {
-                    NavigationBarItem(
-                        selected = tab == 0,
-                        onClick = { tab = 0; vm.closeBrowse() },
-                        icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
-                        label = { Text("Home") }
-                    )
-                    NavigationBarItem(
-                        selected = tab == 1,
-                        onClick = { tab = 1; vm.closeBrowse() },
-                        icon = { Icon(Icons.Default.Search, contentDescription = "Search") },
-                        label = { Text("Search") }
-                    )
-                    NavigationBarItem(
-                        selected = tab == 2,
-                        onClick = { tab = 2; vm.closeBrowse() },
-                        icon = { Icon(Icons.Default.Favorite, contentDescription = "Favorites") },
-                        label = { Text("Favorites") }
-                    )
-                    NavigationBarItem(
-                        selected = tab == 3,
-                        onClick = { tab = 3; vm.closeBrowse() },
-                        icon = { Icon(Icons.Default.Person, contentDescription = "Account") },
-                        label = { Text("Account") }
-                    )
+            if (!showSettings && !showStats) {
+                Column {
+                    state.currentTrack?.let { track ->
+                        MiniPlayerBar(
+                            track = track,
+                            isPlaying = state.isPlaying,
+                            isBuffering = state.isBuffering,
+                            positionMs = state.positionMs,
+                            durationMs = state.durationMs,
+                            onTogglePlay = { vm.togglePlayPause() },
+                            onNext = { vm.skipNext() },
+                            onPrev = { vm.skipPrevious() },
+                            onClick = { showNowPlaying = true }
+                        )
+                    }
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = tab == 0,
+                            onClick = { tab = 0; vm.closeBrowse() },
+                            icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
+                            label = { Text("Home") }
+                        )
+                        NavigationBarItem(
+                            selected = tab == 1,
+                            onClick = { tab = 1; vm.closeBrowse() },
+                            icon = { Icon(Icons.Default.Explore, contentDescription = "Explore") },
+                            label = { Text("Explore") }
+                        )
+                        NavigationBarItem(
+                            selected = tab == 2,
+                            onClick = { tab = 2; vm.closeBrowse() },
+                            icon = { Icon(Icons.Default.Search, contentDescription = "Search") },
+                            label = { Text("Search") }
+                        )
+                        NavigationBarItem(
+                            selected = tab == 3,
+                            onClick = { tab = 3; vm.closeBrowse() },
+                            icon = { Icon(Icons.Default.LibraryMusic, contentDescription = "Library") },
+                            label = { Text("Library") }
+                        )
+                    }
                 }
             }
         }
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
+        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
             when {
+                showSettings -> SettingsScreen(
+                    state = state,
+                    vm = vm,
+                    onSignIn = { showSignInWebView = true },
+                    onBack = { showSettings = false }
+                )
+                showStats -> StatsScreen(
+                    state = state,
+                    vm = vm,
+                    onBack = { showStats = false }
+                )
                 state.browseData != null -> BrowseScreen(
+                    browseId = state.currentBrowseId ?: "",
                     data = state.browseData!!,
+                    state = state,
+                    vm = vm,
                     onBack = { vm.closeBrowse() },
-                    onPlayTrack = { t -> vm.playTrack(t, state.browseData!!.tracks) }
+                    onTrackMore = { contextMenuTrack = it }
                 )
                 tab == 0 -> HomeScreen(
                     state = state,
                     onSelectChip = { vm.loadHome(it) },
-                    onPlayTrack = { t -> vm.playTrack(t) },
+                    onPlayTrack = { t, q -> vm.playTrack(t, q) },
                     onOpenCard = { c -> vm.openBrowse(c.id) },
-                    onRefresh = { vm.loadHome(state.selectedChipParams) }
+                    onRefresh = { vm.loadHome(state.selectedChipParams) },
+                    onOpenAi = { showAiAssistant = true },
+                    onOpenSettings = { showSettings = true },
+                    onTrackMore = { contextMenuTrack = it }
                 )
-                tab == 1 -> SearchScreen(
-                    state = state,
-                    onSearch = { q, f -> vm.search(q, f) },
+                tab == 1 -> ExploreScreen(
+                    explore = state.explore,
+                    onRefresh = { vm.loadExplore() },
                     onPlayTrack = { t -> vm.playTrack(t) },
                     onOpenCard = { c -> vm.openBrowse(c.id) }
                 )
-                tab == 2 -> FavoritesScreen(
-                    favorites = state.favorites,
-                    currentTrackId = state.currentTrack?.id,
-                    onPlayTrack = { t -> vm.playTrack(t, state.favorites) },
-                    onRemoveFavorite = { t -> vm.toggleFavorite(t) }
+                tab == 2 -> SearchScreen(
+                    state = state,
+                    onQueryChange = { vm.updateSearchInput(it) },
+                    onSearch = { q, f -> vm.search(q, f) },
+                    onDeleteHistory = { vm.deleteSearchQuery(it) },
+                    onClearHistory = { vm.clearSearchHistory() },
+                    onPlayTrack = { t -> vm.playTrack(t) },
+                    onOpenCard = { c -> vm.openBrowse(c.id) },
+                    onTrackMore = { contextMenuTrack = it }
                 )
-                else -> AccountScreen(
-                    isSignedIn = state.signedInCookie != null,
-                    onSignIn = { showSignInWebView = true },
-                    onSignOut = { vm.signOut() }
+                else -> LibraryScreen(
+                    state = state,
+                    vm = vm,
+                    onOpenAlbum = { vm.openBrowse(it) },
+                    onOpenArtist = { vm.openBrowse(it) },
+                    onOpenStats = { showStats = true },
+                    onRequestLocalPermission = { localPermLauncher.launch(vm.localMusicRepo.requiredPermission()) },
+                    onTrackMore = { contextMenuTrack = it }
                 )
             }
 
             if (state.isLoadingBrowse) {
-                CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center),
-                    color = AeriRed
-                )
+                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             }
 
             state.errorMessage?.let { err ->
                 Snackbar(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(12.dp),
-                    action = {
-                        TextButton(onClick = { vm.clearError() }) {
-                            Text("Dismiss", color = AeriRed)
-                        }
-                    }
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                    action = { TextButton(onClick = { vm.clearError() }) { Text("Dismiss") } }
                 ) {
                     Text(err, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -201,19 +244,43 @@ fun AeriApp(vm: MainViewModel = viewModel()) {
     }
 
     if (showNowPlaying && state.currentTrack != null) {
-        val current = state.currentTrack!!
         NowPlayingDialog(
             state = state,
-            isFavorite = vm.isFavorite(current.id),
+            vm = vm,
             onDismiss = { showNowPlaying = false },
-            onTogglePlay = { vm.togglePlayPause() },
-            onNext = { vm.skipNext() },
-            onPrev = { vm.skipPrevious() },
-            onSeek = { vm.seekTo(it) },
-            onToggleShuffle = { vm.toggleShuffle() },
-            onCycleRepeat = { vm.cycleRepeat() },
-            onToggleFavorite = { vm.toggleFavorite(current) },
-            onPlayQueueTrack = { t -> vm.playTrack(t, state.queue) }
+            onAddToPlaylist = { addToPlaylistTrack = it }
+        )
+    }
+
+    contextMenuTrack?.let { t ->
+        TrackContextMenuSheet(
+            track = t,
+            isFavorite = vm.isFavorite(t.id),
+            onDismiss = { contextMenuTrack = null },
+            onPlayNext = { vm.playNext(t) },
+            onAddToQueue = { vm.addToQueue(t) },
+            onToggleFavorite = { vm.toggleFavorite(t) },
+            onAddToPlaylist = { addToPlaylistTrack = t },
+            onStartRadio = { vm.playTrack(t) }
+        )
+    }
+
+    addToPlaylistTrack?.let { t ->
+        AddToPlaylistDialog(
+            track = t,
+            playlists = state.playlists,
+            onDismiss = { addToPlaylistTrack = null },
+            onSelectPlaylist = { pid -> vm.addTrackToPlaylist(pid, t) },
+            onCreateNew = { name -> vm.createPlaylist(name, initialTracks = listOf(t)) }
+        )
+    }
+
+    if (showAiAssistant) {
+        AiAssistantSheet(
+            state = state,
+            vm = vm,
+            onDismiss = { showAiAssistant = false },
+            onOpenSettings = { showSettings = true }
         )
     }
 
@@ -232,21 +299,24 @@ fun AeriApp(vm: MainViewModel = viewModel()) {
 fun HomeScreen(
     state: UiState,
     onSelectChip: (String) -> Unit,
-    onPlayTrack: (Track) -> Unit,
+    onPlayTrack: (Track, List<Track>?) -> Unit,
     onOpenCard: (Card) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onOpenAi: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onTrackMore: (Track) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Aeri", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            IconButton(onClick = onRefresh) {
-                Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Row {
+                IconButton(onClick = onOpenAi) { Icon(Icons.Default.AutoAwesome, contentDescription = "AI Assistant") }
+                IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
+                IconButton(onClick = onOpenSettings) { Icon(Icons.Default.Settings, contentDescription = "Settings") }
             }
         }
 
@@ -270,7 +340,7 @@ fun HomeScreen(
 
         if (state.isLoadingHome && home == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = AeriRed)
+                CircularProgressIndicator()
             }
         } else if (home == null) {
             Column(
@@ -278,63 +348,156 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Icon(Icons.Default.WifiOff, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(48.dp))
+                Icon(Icons.Default.WifiOff, contentDescription = null, modifier = Modifier.size(48.dp))
                 Spacer(Modifier.height(12.dp))
-                Text("Could not load music feed", color = Color.Gray)
+                Text("Could not load music feed")
                 Spacer(Modifier.height(12.dp))
-                Button(
-                    onClick = onRefresh,
-                    colors = ButtonDefaults.buttonColors(containerColor = AeriRed)
-                ) {
-                    Text("Retry")
-                }
+                Button(onClick = onRefresh) { Text("Retry") }
             }
         } else {
             LazyColumn(
                 contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                items(home.shelves) { shelf ->
-                    Column {
-                        if (shelf.title.isNotEmpty()) {
+                if (state.recentlyPlayed.isNotEmpty() && state.selectedChipParams.isEmpty()) {
+                    item {
+                        Column {
                             Text(
-                                text = shelf.title,
+                                "Recently Played",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                             )
-                        }
-                        if (shelf.tracks.isNotEmpty()) {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(shelf.tracks) { track ->
+                                items(state.recentlyPlayed.take(15)) { h ->
                                     MediaCardItem(
-                                        title = track.title,
-                                        subtitle = track.artist,
-                                        thumbUrl = track.thumbUrl,
-                                        onClick = { onPlayTrack(track) }
-                                    )
-                                }
-                            }
-                        }
-                        if (shelf.cards.isNotEmpty()) {
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                items(shelf.cards) { card ->
-                                    MediaCardItem(
-                                        title = card.title,
-                                        subtitle = card.subtitle,
-                                        thumbUrl = card.thumbUrl,
-                                        onClick = { onOpenCard(card) }
+                                        title = h.track.title,
+                                        subtitle = h.track.artist,
+                                        thumbUrl = h.track.thumbUrl,
+                                        onClick = { onPlayTrack(h.track, null) }
                                     )
                                 }
                             }
                         }
                     }
+                }
+
+                if (state.personalizedMixes.isNotEmpty() && state.selectedChipParams.isEmpty()) {
+                    item {
+                        Column {
+                            Text(
+                                "Made for You",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(state.personalizedMixes) { mix ->
+                                    MediaCardItem(
+                                        title = mix.title,
+                                        subtitle = mix.subtitle,
+                                        thumbUrl = mix.tracks.firstOrNull()?.thumbUrl ?: "",
+                                        onClick = { if (mix.tracks.isNotEmpty()) onPlayTrack(mix.tracks.first(), mix.tracks) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                items(home.shelves) { shelf ->
+                    ShelfSection(
+                        shelf = shelf,
+                        onPlayTrack = { t -> onPlayTrack(t, null) },
+                        onOpenCard = onOpenCard
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ExploreScreen(
+    explore: HomeData?,
+    onRefresh: () -> Unit,
+    onPlayTrack: (Track) -> Unit,
+    onOpenCard: (Card) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Explore & Charts", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
+        }
+        if (explore == null) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Button(onClick = onRefresh) { Text("Load Explore") }
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                items(explore.shelves) { shelf ->
+                    ShelfSection(shelf = shelf, onPlayTrack = onPlayTrack, onOpenCard = onOpenCard)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfSection(
+    shelf: Shelf,
+    onPlayTrack: (Track) -> Unit,
+    onOpenCard: (Card) -> Unit
+) {
+    Column {
+        if (shelf.title.isNotEmpty()) {
+            Text(
+                text = shelf.title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
+        if (shelf.tracks.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(shelf.tracks) { track ->
+                    MediaCardItem(
+                        title = track.title,
+                        subtitle = track.artist,
+                        thumbUrl = track.thumbUrl,
+                        onClick = { onPlayTrack(track) }
+                    )
+                }
+            }
+        }
+        if (shelf.cards.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(shelf.cards) { card ->
+                    MediaCardItem(
+                        title = card.title,
+                        subtitle = card.subtitle,
+                        thumbUrl = card.thumbUrl,
+                        onClick = { onOpenCard(card) }
+                    )
                 }
             }
         }
@@ -344,32 +507,53 @@ fun HomeScreen(
 @Composable
 fun SearchScreen(
     state: UiState,
+    onQueryChange: (String) -> Unit,
     onSearch: (String, String) -> Unit,
+    onDeleteHistory: (String) -> Unit,
+    onClearHistory: () -> Unit,
     onPlayTrack: (Track) -> Unit,
-    onOpenCard: (Card) -> Unit
+    onOpenCard: (Card) -> Unit,
+    onTrackMore: (Track) -> Unit
 ) {
-    var query by remember { mutableStateOf(state.searchQuery) }
     val filters = listOf("" to "All", "songs" to "Songs", "albums" to "Albums", "playlists" to "Playlists", "artists" to "Artists")
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                onQueryChange(spoken)
+                onSearch(spoken, state.searchFilter)
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(top = 12.dp)) {
         OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
+            value = state.searchQuery,
+            onValueChange = onQueryChange,
             placeholder = { Text("Search songs, albums, artists...") },
             singleLine = true,
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = ""; onSearch("", state.searchFilter) }) {
-                        Icon(Icons.Default.Close, contentDescription = "Clear")
+                Row {
+                    if (state.searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { onQueryChange(""); onSearch("", state.searchFilter) }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear")
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            }
+                            runCatching { voiceLauncher.launch(intent) }
+                        }) {
+                            Icon(Icons.Default.Mic, contentDescription = "Voice Search")
+                        }
                     }
                 }
             },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { onSearch(query, state.searchFilter) }),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+            keyboardActions = KeyboardActions(onSearch = { onSearch(state.searchQuery, state.searchFilter) }),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
         )
 
         LazyRow(
@@ -379,15 +563,56 @@ fun SearchScreen(
             items(filters) { (key, label) ->
                 FilterChip(
                     selected = state.searchFilter == key,
-                    onClick = { onSearch(query, key) },
+                    onClick = { onSearch(state.searchQuery, key) },
                     label = { Text(label) }
                 )
             }
         }
 
-        if (state.isSearching) {
+        if (state.searchSuggestions.isNotEmpty() && state.searchResults.isEmpty()) {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(state.searchSuggestions) { sug ->
+                    ListItem(
+                        headlineContent = { Text(sug) },
+                        leadingContent = { Icon(Icons.Default.Search, contentDescription = null) },
+                        modifier = Modifier.clickable { onSearch(sug, state.searchFilter) }
+                    )
+                }
+            }
+        } else if (state.isSearching) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = AeriRed)
+                CircularProgressIndicator()
+            }
+        } else if (state.searchResults.isEmpty() && state.searchQuery.isBlank()) {
+            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                if (state.searchHistory.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Recent Searches", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = onClearHistory) { Text("Clear") }
+                    }
+                    LazyColumn {
+                        items(state.searchHistory) { q ->
+                            ListItem(
+                                headlineContent = { Text(q) },
+                                leadingContent = { Icon(Icons.Default.History, contentDescription = null) },
+                                trailingContent = {
+                                    IconButton(onClick = { onDeleteHistory(q) }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Remove")
+                                    }
+                                },
+                                modifier = Modifier.clickable { onSearch(q, state.searchFilter) }
+                            )
+                        }
+                    }
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Search for any song, album, or artist", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                }
             }
         } else {
             LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -403,7 +628,13 @@ fun SearchScreen(
                         }
                     }
                     items(shelf.tracks) { track ->
-                        TrackRowItem(track = track, onClick = { onPlayTrack(track) })
+                        TrackRowItem(
+                            track = track,
+                            isCurrent = track.id == state.currentTrack?.id,
+                            compact = state.settings.compactMode,
+                            onMoreClick = { onTrackMore(track) },
+                            onClick = { onPlayTrack(track) }
+                        )
                     }
                     items(shelf.cards) { card ->
                         Row(
@@ -415,17 +646,14 @@ fun SearchScreen(
                         ) {
                             AsyncImage(
                                 model = card.thumbUrl,
-                                contentDescription = null,
+                                contentDescription = card.title,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(SurfaceCard)
+                                modifier = Modifier.size(52.dp).clip(RoundedCornerShape(8.dp))
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(card.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-                                Text(card.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                Text(card.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
                             }
                         }
                     }
@@ -437,15 +665,20 @@ fun SearchScreen(
 
 @Composable
 fun BrowseScreen(
+    browseId: String,
     data: BrowseData,
+    state: UiState,
+    vm: MainViewModel,
     onBack: () -> Unit,
-    onPlayTrack: (Track) -> Unit
+    onTrackMore: (Track) -> Unit
 ) {
+    val isArtist = browseId.startsWith("UC")
+    val isSavedAlbum = state.savedAlbums.any { it.id == browseId }
+    val isFollowed = state.followedArtists.any { it.id == browseId }
+
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
@@ -455,461 +688,74 @@ fun BrowseScreen(
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     AsyncImage(
                         model = data.thumbUrl,
-                        contentDescription = null,
+                        contentDescription = data.title,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(110.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(SurfaceCard)
+                        modifier = Modifier.size(110.dp).clip(RoundedCornerShape(if (isArtist) 55.dp else 12.dp))
                     )
                     Spacer(Modifier.width(16.dp))
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(data.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(4.dp))
-                        Text(data.subtitle, style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                        if (data.subtitle.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(data.subtitle, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                        }
                         Spacer(Modifier.height(10.dp))
-                        if (data.tracks.isNotEmpty()) {
-                            Button(
-                                onClick = { onPlayTrack(data.tracks.first()) },
-                                colors = ButtonDefaults.buttonColors(containerColor = AeriRed)
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                Spacer(Modifier.width(4.dp))
-                                Text("Play All")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (data.tracks.isNotEmpty()) {
+                                item {
+                                    Button(onClick = { vm.playTrack(data.tracks.first(), data.tracks) }) {
+                                        Text("Play All")
+                                    }
+                                }
+                                item {
+                                    OutlinedButton(onClick = { vm.playTrack(data.tracks.random(), data.tracks, shuffle = true) }) {
+                                        Text("Shuffle")
+                                    }
+                                }
+                            }
+                            if (data.radioPlaylistId != null) {
+                                item {
+                                    OutlinedButton(onClick = { vm.startPlaylistRadio(data.radioPlaylistId, data.tracks.firstOrNull()) }) {
+                                        Text("Radio")
+                                    }
+                                }
+                            }
+                            if (isArtist) {
+                                item {
+                                    OutlinedButton(onClick = { vm.toggleFollowArtist(browseId, data.title, data.thumbUrl) }) {
+                                        Text(if (isFollowed) "Following" else "Follow")
+                                    }
+                                }
+                            } else if (browseId.isNotEmpty()) {
+                                item {
+                                    OutlinedButton(onClick = { vm.toggleSaveAlbum(browseId, data.title, data.subtitle, data.thumbUrl) }) {
+                                        Text(if (isSavedAlbum) "Saved" else "Save")
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             items(data.tracks) { track ->
-                TrackRowItem(track = track, onClick = { onPlayTrack(track) })
-            }
-        }
-    }
-}
-
-@Composable
-fun FavoritesScreen(
-    favorites: List<Track>,
-    currentTrackId: String?,
-    onPlayTrack: (Track) -> Unit,
-    onRemoveFavorite: (Track) -> Unit
-) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Favorites", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            if (favorites.isNotEmpty()) {
-                Button(
-                    onClick = { onPlayTrack(favorites.first()) },
-                    colors = ButtonDefaults.buttonColors(containerColor = AeriRed)
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Play All")
-                }
-            }
-        }
-        if (favorites.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.FavoriteBorder, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(48.dp))
-                    Spacer(Modifier.height(8.dp))
-                    Text("No favorite tracks yet", color = Color.Gray)
-                    Text("Tap the heart icon while playing a song", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                }
-            }
-        } else {
-            LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
-                items(favorites, key = { it.id }) { track ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(modifier = Modifier.weight(1f)) {
-                            TrackRowItem(
-                                track = track,
-                                isCurrent = track.id == currentTrackId,
-                                onClick = { onPlayTrack(track) }
-                            )
-                        }
-                        IconButton(onClick = { onRemoveFavorite(track) }) {
-                            Icon(Icons.Default.Favorite, contentDescription = "Remove favorite", tint = AeriRed)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AccountScreen(
-    isSignedIn: Boolean,
-    onSignIn: () -> Unit,
-    onSignOut: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Icon(Icons.Default.MusicNote, contentDescription = null, tint = AeriRed, modifier = Modifier.size(64.dp))
-        Spacer(Modifier.height(16.dp))
-        Text("Aeri for Android", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text(
-            if (isSignedIn) "Signed in to YouTube Music" else "Browsing anonymously (ad-free)",
-            color = Color.Gray
-        )
-        Spacer(Modifier.height(24.dp))
-        if (isSignedIn) {
-            OutlinedButton(onClick = onSignOut) { Text("Sign Out") }
-        } else {
-            Button(
-                onClick = onSignIn,
-                colors = ButtonDefaults.buttonColors(containerColor = AeriRed)
-            ) {
-                Text("Sign in with Google")
-            }
-        }
-    }
-}
-
-@Composable
-fun MediaCardItem(
-    title: String,
-    subtitle: String,
-    thumbUrl: String,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .width(140.dp)
-            .clickable(onClick = onClick)
-    ) {
-        AsyncImage(
-            model = thumbUrl,
-            contentDescription = title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(140.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(SurfaceCard)
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-        Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-    }
-}
-
-@Composable
-fun TrackRowItem(track: Track, isCurrent: Boolean = false, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        AsyncImage(
-            model = track.thumbUrl,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(52.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(SurfaceCard)
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                track.title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                fontWeight = FontWeight.Medium,
-                color = if (isCurrent) AeriRed else Color.White
-            )
-            Text(track.artist, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-        }
-        if (isCurrent) {
-            Icon(Icons.Default.GraphicEq, contentDescription = "Playing", tint = AeriRed, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-        }
-        track.durationSec?.let { d ->
-            Text("%d:%02d".format(d / 60, d % 60), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-        }
-    }
-}
-
-@Composable
-fun MiniPlayerBar(
-    track: Track,
-    isPlaying: Boolean,
-    isBuffering: Boolean,
-    positionMs: Long,
-    durationMs: Long,
-    onTogglePlay: () -> Unit,
-    onNext: () -> Unit,
-    onClick: () -> Unit
-) {
-    Surface(
-        color = Color(0xFF1F1F26),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-    ) {
-        Column {
-            val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.fillMaxWidth().height(2.dp),
-                color = AeriRed,
-                trackColor = Color(0xFF2C2C35)
-            )
-            Row(
-                modifier = Modifier
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AsyncImage(
-                    model = track.thumbUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(SurfaceCard)
+                TrackRowItem(
+                    track = track,
+                    isCurrent = track.id == state.currentTrack?.id,
+                    compact = state.settings.compactMode,
+                    onMoreClick = { onTrackMore(track) },
+                    onClick = { vm.playTrack(track, data.tracks) }
                 )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                    Text(track.artist, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                }
-                if (isBuffering) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = AeriRed)
-                } else {
-                    IconButton(onClick = onTogglePlay) {
-                        Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play/Pause")
-                    }
-                }
-                IconButton(onClick = onNext) {
-                    Icon(Icons.Default.SkipNext, contentDescription = "Next")
-                }
             }
-        }
-    }
-}
-
-@Composable
-fun NowPlayingDialog(
-    state: UiState,
-    isFavorite: Boolean,
-    onDismiss: () -> Unit,
-    onTogglePlay: () -> Unit,
-    onNext: () -> Unit,
-    onPrev: () -> Unit,
-    onSeek: (Long) -> Unit,
-    onToggleShuffle: () -> Unit,
-    onCycleRepeat: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    onPlayQueueTrack: (Track) -> Unit
-) {
-    val track = state.currentTrack ?: return
-    var subTab by remember { mutableIntStateOf(0) } // 0 = Artwork, 1 = Lyrics, 2 = Up Next
-    var isDragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            color = DarkBg,
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Close")
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = subTab == 0, onClick = { subTab = 0 }, label = { Text("Song") })
-                        FilterChip(selected = subTab == 1, onClick = { subTab = 1 }, label = { Text("Lyrics") })
-                        FilterChip(selected = subTab == 2, onClick = { subTab = 2 }, label = { Text("Queue (${state.queue.size})") })
-                    }
-                    Spacer(Modifier.width(48.dp))
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when (subTab) {
-                        0 -> Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            AsyncImage(
-                                model = track.thumbUrl,
-                                contentDescription = track.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(280.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(SurfaceCard)
-                            )
-                        }
-                        1 -> {
-                            val lyr = state.lyrics
-                            if (state.isLoadingLyrics) {
-                                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center), color = AeriRed)
-                            } else if (lyr == null || lyr.lines.isEmpty()) {
-                                Text("No lyrics available", color = Color.Gray, modifier = Modifier.align(Alignment.Center))
-                            } else {
-                                val activeIndex = if (lyr.synced) {
-                                    lyr.lines.indexOfLast { it.timeMs <= state.positionMs }
-                                } else -1
-                                val listState = rememberLazyListState()
-                                LaunchedEffect(activeIndex) {
-                                    if (activeIndex >= 0) {
-                                        listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
-                                    }
-                                }
-                                LazyColumn(
-                                    state = listState,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(vertical = 16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    items(lyr.lines.size) { i ->
-                                        val line = lyr.lines[i]
-                                        val isCurrent = i == activeIndex
-                                        Text(
-                                            text = line.text.ifEmpty { "♪" },
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isCurrent) Color.White else Color.Gray,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable(enabled = lyr.synced) { onSeek(line.timeMs) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        else -> LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            itemsIndexed(state.queue) { index, qt ->
-                                TrackRowItem(
-                                    track = qt,
-                                    isCurrent = index == state.queueIndex,
-                                    onClick = { onPlayQueueTrack(qt) }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(track.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(track.artist, style = MaterialTheme.typography.bodyMedium, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    IconButton(onClick = onToggleFavorite) {
-                        Icon(
-                            if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            contentDescription = "Favorite",
-                            tint = if (isFavorite) AeriRed else Color.Gray
-                        )
-                    }
-                }
+            items(data.shelves) { shelf ->
                 Spacer(Modifier.height(12.dp))
-
-                val dur = state.durationMs.coerceAtLeast(1L)
-                val currentFrac = if (isDragging) dragFraction else (state.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                val displayedPosMs = if (isDragging) (dragFraction * dur).toLong() else state.positionMs
-
-                Slider(
-                    value = currentFrac,
-                    onValueChange = { frac ->
-                        isDragging = true
-                        dragFraction = frac
-                    },
-                    onValueChangeFinished = {
-                        onSeek((dragFraction * dur).toLong())
-                        isDragging = false
-                    },
-                    colors = SliderDefaults.colors(thumbColor = AeriRed, activeTrackColor = AeriRed)
+                ShelfSection(
+                    shelf = shelf,
+                    onPlayTrack = { t -> vm.playTrack(t) },
+                    onOpenCard = { c -> vm.openBrowse(c.id) }
                 )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatMs(displayedPosMs), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                    Text(formatMs(state.durationMs), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onToggleShuffle) {
-                        Icon(
-                            Icons.Default.Shuffle,
-                            contentDescription = "Shuffle",
-                            tint = if (state.shuffleEnabled) AeriRed else Color.Gray
-                        )
-                    }
-                    IconButton(onClick = onPrev, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(36.dp))
-                    }
-                    FilledIconButton(
-                        onClick = onTogglePlay,
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = AeriRed),
-                        modifier = Modifier.size(64.dp)
-                    ) {
-                        Icon(
-                            if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "Play/Pause",
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-                    IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.SkipNext, contentDescription = "Next", modifier = Modifier.size(36.dp))
-                    }
-                    IconButton(onClick = onCycleRepeat) {
-                        val (icon, tint) = when (state.repeatMode) {
-                            Player.REPEAT_MODE_ONE -> Icons.Default.RepeatOne to AeriRed
-                            Player.REPEAT_MODE_ALL -> Icons.Default.Repeat to AeriRed
-                            else -> Icons.Default.Repeat to Color.Gray
-                        }
-                        Icon(icon, contentDescription = "Repeat", tint = tint)
-                    }
-                }
             }
         }
     }
@@ -925,16 +771,11 @@ fun GoogleSignInDialog(
         Scaffold(
             topBar = {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(SurfaceCard)
-                        .padding(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close")
-                    }
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close") }
                     Text("Sign in to YouTube Music", fontWeight = FontWeight.SemiBold)
                     TextButton(onClick = {
                         val cookies = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""
@@ -942,15 +783,13 @@ fun GoogleSignInDialog(
                             onSignedIn(cookies)
                         }
                     }) {
-                        Text("Done", color = AeriRed)
+                        Text("Done")
                     }
                 }
             }
         ) { padding ->
             AndroidView(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
+                modifier = Modifier.fillMaxSize().padding(padding),
                 factory = { ctx ->
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
@@ -973,9 +812,4 @@ fun GoogleSignInDialog(
             )
         }
     }
-}
-
-private fun formatMs(ms: Long): String {
-    val totalSec = (ms / 1000).coerceAtLeast(0)
-    return "%d:%02d".format(totalSec / 60, totalSec % 60)
 }

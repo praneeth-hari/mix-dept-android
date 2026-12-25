@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -14,6 +15,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "tracks")
@@ -24,6 +27,8 @@ data class TrackEntity(
     val album: String? = null,
     @ColumnInfo(name = "duration_sec") val durationSec: Int? = null,
     @ColumnInfo(name = "thumb_url") val thumbUrl: String = "",
+    @ColumnInfo(name = "is_local", defaultValue = "0") val isLocal: Boolean = false,
+    @ColumnInfo(name = "local_uri") val localUri: String? = null,
     @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -44,8 +49,126 @@ data class FavoriteEntity(
     @ColumnInfo(name = "added_at_ms") val addedAtMs: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "playlists")
+data class PlaylistEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val description: String = "",
+    @ColumnInfo(name = "custom_art_uri") val customArtUri: String? = null,
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long = System.currentTimeMillis(),
+    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "playlist_tracks",
+    primaryKeys = ["playlist_id", "track_id"],
+    foreignKeys = [
+        ForeignKey(
+            entity = PlaylistEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["playlist_id"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = TrackEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["track_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["playlist_id", "position"]),
+        Index(value = ["track_id"])
+    ]
+)
+data class PlaylistTrackCrossRef(
+    @ColumnInfo(name = "playlist_id") val playlistId: Long,
+    @ColumnInfo(name = "track_id") val trackId: String,
+    val position: Int,
+    @ColumnInfo(name = "added_at_ms") val addedAtMs: Long = System.currentTimeMillis()
+)
+
+data class PlaylistWithCount(
+    @Embedded val playlist: PlaylistEntity,
+    @ColumnInfo(name = "track_count") val trackCount: Int,
+    @ColumnInfo(name = "cover_thumb") val coverThumb: String?
+)
+
+@Entity(
+    tableName = "listening_history",
+    foreignKeys = [
+        ForeignKey(
+            entity = TrackEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["track_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["track_id"]),
+        Index(value = ["played_at_ms"])
+    ]
+)
+data class ListeningHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(name = "track_id") val trackId: String,
+    @ColumnInfo(name = "played_at_ms") val playedAtMs: Long = System.currentTimeMillis(),
+    @ColumnInfo(name = "duration_played_ms") val durationPlayedMs: Long = 0L
+)
+
+data class HistoryTrackItem(
+    @Embedded val track: TrackEntity,
+    @ColumnInfo(name = "played_at_ms") val playedAtMs: Long,
+    @ColumnInfo(name = "duration_played_ms") val durationPlayedMs: Long
+)
+
+data class TrackPlayCount(
+    @Embedded val track: TrackEntity,
+    @ColumnInfo(name = "play_count") val playCount: Int,
+    @ColumnInfo(name = "total_ms") val totalMs: Long
+)
+
+@Entity(tableName = "search_history")
+data class SearchHistoryEntity(
+    @PrimaryKey val query: String,
+    @ColumnInfo(name = "searched_at_ms") val searchedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "saved_albums")
+data class SavedAlbumEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val artist: String,
+    @ColumnInfo(name = "thumb_url") val thumbUrl: String = "",
+    @ColumnInfo(name = "saved_at_ms") val savedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "followed_artists")
+data class FollowedArtistEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    @ColumnInfo(name = "thumb_url") val thumbUrl: String = "",
+    @ColumnInfo(name = "followed_at_ms") val followedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "playback_queue")
+data class PlaybackQueueEntity(
+    @PrimaryKey val position: Int,
+    @ColumnInfo(name = "track_id") val trackId: String,
+    @ColumnInfo(name = "is_current") val isCurrent: Boolean = false,
+    @ColumnInfo(name = "last_position_ms") val lastPositionMs: Long = 0L
+)
+
+data class QueuedTrackItem(
+    @Embedded val track: TrackEntity,
+    val position: Int,
+    @ColumnInfo(name = "is_current") val isCurrent: Boolean,
+    @ColumnInfo(name = "last_position_ms") val lastPositionMs: Long
+)
+
 @Dao
 interface LibraryDao {
+    // --- Tracks & Favorites ---
     @Query(
         """
         SELECT t.* FROM tracks t
@@ -85,23 +208,337 @@ interface LibraryDao {
             true
         }
     }
+
+    // --- Playlists ---
+    @Query(
+        """
+        SELECT p.*,
+            (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS track_count,
+            COALESCE(
+                p.custom_art_uri,
+                (SELECT t.thumb_url FROM playlist_tracks pt
+                 INNER JOIN tracks t ON t.id = pt.track_id
+                 WHERE pt.playlist_id = p.id
+                 ORDER BY pt.position ASC LIMIT 1)
+            ) AS cover_thumb
+        FROM playlists p
+        ORDER BY p.updated_at_ms DESC
+        """
+    )
+    fun observePlaylists(): Flow<List<PlaylistWithCount>>
+
+    @Query("SELECT * FROM playlists WHERE id = :playlistId LIMIT 1")
+    fun observePlaylist(playlistId: Long): Flow<PlaylistEntity?>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        INNER JOIN playlist_tracks pt ON t.id = pt.track_id
+        WHERE pt.playlist_id = :playlistId
+        ORDER BY pt.position ASC
+        """
+    )
+    fun observePlaylistTracks(playlistId: Long): Flow<List<TrackEntity>>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        INNER JOIN playlist_tracks pt ON t.id = pt.track_id
+        WHERE pt.playlist_id = :playlistId
+        ORDER BY pt.position ASC
+        """
+    )
+    suspend fun getPlaylistTracksOnce(playlistId: Long): List<TrackEntity>
+
+    @Insert
+    suspend fun insertPlaylist(playlist: PlaylistEntity): Long
+
+    @Query("UPDATE playlists SET name = :name, description = :description, custom_art_uri = :customArtUri, updated_at_ms = :now WHERE id = :playlistId")
+    suspend fun updatePlaylistMeta(playlistId: Long, name: String, description: String, customArtUri: String?, now: Long)
+
+    @Query("DELETE FROM playlists WHERE id = :playlistId")
+    suspend fun deletePlaylist(playlistId: Long)
+
+    @Query("SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = :playlistId")
+    suspend fun getMaxPlaylistPosition(playlistId: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPlaylistTrack(crossRef: PlaylistTrackCrossRef)
+
+    @Query("DELETE FROM playlist_tracks WHERE playlist_id = :playlistId AND track_id = :trackId")
+    suspend fun deletePlaylistTrack(playlistId: Long, trackId: String)
+
+    @Query("DELETE FROM playlist_tracks WHERE playlist_id = :playlistId")
+    suspend fun clearPlaylistTracks(playlistId: Long)
+
+    @Query("UPDATE playlists SET updated_at_ms = :now WHERE id = :playlistId")
+    suspend fun touchPlaylist(playlistId: Long, now: Long)
+
+    @Transaction
+    suspend fun addTrackToPlaylist(playlistId: Long, track: TrackEntity) {
+        upsertTrack(track)
+        val nextPos = getMaxPlaylistPosition(playlistId) + 1
+        insertPlaylistTrack(PlaylistTrackCrossRef(playlistId, track.id, nextPos))
+        touchPlaylist(playlistId, System.currentTimeMillis())
+    }
+
+    @Transaction
+    suspend fun addTracksToPlaylist(playlistId: Long, tracks: List<TrackEntity>) {
+        if (tracks.isEmpty()) return
+        upsertTracks(tracks)
+        var pos = getMaxPlaylistPosition(playlistId) + 1
+        val now = System.currentTimeMillis()
+        for (t in tracks) {
+            insertPlaylistTrack(PlaylistTrackCrossRef(playlistId, t.id, pos++, now))
+        }
+        touchPlaylist(playlistId, now)
+    }
+
+    @Transaction
+    suspend fun replacePlaylistOrder(playlistId: Long, orderedTrackIds: List<String>) {
+        clearPlaylistTracks(playlistId)
+        val now = System.currentTimeMillis()
+        orderedTrackIds.forEachIndexed { idx, trackId ->
+            insertPlaylistTrack(PlaylistTrackCrossRef(playlistId, trackId, idx, now))
+        }
+        touchPlaylist(playlistId, now)
+    }
+
+    // --- Listening History & Analytics ---
+    @Insert
+    suspend fun insertHistory(entry: ListeningHistoryEntity)
+
+    @Transaction
+    suspend fun recordPlay(track: TrackEntity, durationPlayedMs: Long) {
+        upsertTrack(track)
+        insertHistory(ListeningHistoryEntity(trackId = track.id, durationPlayedMs = durationPlayedMs))
+    }
+
+    @Query(
+        """
+        SELECT t.*, MAX(h.played_at_ms) AS played_at_ms, SUM(h.duration_played_ms) AS duration_played_ms
+        FROM listening_history h
+        INNER JOIN tracks t ON t.id = h.track_id
+        GROUP BY h.track_id
+        ORDER BY played_at_ms DESC
+        LIMIT :limit
+        """
+    )
+    fun observeRecentlyPlayed(limit: Int = 50): Flow<List<HistoryTrackItem>>
+
+    @Query(
+        """
+        SELECT t.*, h.played_at_ms, h.duration_played_ms
+        FROM listening_history h
+        INNER JOIN tracks t ON t.id = h.track_id
+        ORDER BY h.played_at_ms DESC
+        LIMIT :limit
+        """
+    )
+    fun observeHistoryTimeline(limit: Int = 200): Flow<List<HistoryTrackItem>>
+
+    @Query(
+        """
+        SELECT t.*, COUNT(h.id) AS play_count, SUM(h.duration_played_ms) AS total_ms
+        FROM listening_history h
+        INNER JOIN tracks t ON t.id = h.track_id
+        GROUP BY h.track_id
+        ORDER BY play_count DESC, total_ms DESC
+        LIMIT :limit
+        """
+    )
+    fun observeFrequentlyPlayed(limit: Int = 50): Flow<List<TrackPlayCount>>
+
+    @Query("SELECT * FROM listening_history ORDER BY played_at_ms DESC")
+    suspend fun getAllHistoryOnce(): List<ListeningHistoryEntity>
+
+    @Query("SELECT * FROM tracks")
+    suspend fun getAllTracksOnce(): List<TrackEntity>
+
+    @Query("DELETE FROM listening_history")
+    suspend fun clearListeningHistory()
+
+    // --- Search History ---
+    @Query("SELECT * FROM search_history ORDER BY searched_at_ms DESC LIMIT 20")
+    fun observeSearchHistory(): Flow<List<SearchHistoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSearchQuery(entry: SearchHistoryEntity)
+
+    @Query("DELETE FROM search_history WHERE `query` = :query")
+    suspend fun deleteSearchQuery(query: String)
+
+    @Query("DELETE FROM search_history")
+    suspend fun clearSearchHistory()
+
+    // --- Saved Albums & Followed Artists ---
+    @Query("SELECT * FROM saved_albums ORDER BY saved_at_ms DESC")
+    fun observeSavedAlbums(): Flow<List<SavedAlbumEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveAlbum(album: SavedAlbumEntity)
+
+    @Query("DELETE FROM saved_albums WHERE id = :albumId")
+    suspend fun removeSavedAlbum(albumId: String)
+
+    @Query("SELECT * FROM followed_artists ORDER BY followed_at_ms DESC")
+    fun observeFollowedArtists(): Flow<List<FollowedArtistEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun followArtist(artist: FollowedArtistEntity)
+
+    @Query("DELETE FROM followed_artists WHERE id = :artistId")
+    suspend fun unfollowArtist(artistId: String)
+
+    // --- Playback Queue Persistence ---
+    @Query(
+        """
+        SELECT t.*, q.position, q.is_current, q.last_position_ms
+        FROM playback_queue q
+        INNER JOIN tracks t ON t.id = q.track_id
+        ORDER BY q.position ASC
+        """
+    )
+    suspend fun getSavedQueue(): List<QueuedTrackItem>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertQueueItems(items: List<PlaybackQueueEntity>)
+
+    @Query("DELETE FROM playback_queue")
+    suspend fun clearSavedQueue()
+
+    @Query("UPDATE playback_queue SET last_position_ms = :positionMs WHERE is_current = 1")
+    suspend fun updateCurrentQueuePosition(positionMs: Long)
+
+    @Transaction
+    suspend fun saveQueueSnapshot(tracks: List<TrackEntity>, currentIndex: Int, positionMs: Long) {
+        clearSavedQueue()
+        if (tracks.isEmpty()) return
+        upsertTracks(tracks)
+        val entries = tracks.mapIndexed { idx, t ->
+            PlaybackQueueEntity(
+                position = idx,
+                trackId = t.id,
+                isCurrent = idx == currentIndex,
+                lastPositionMs = if (idx == currentIndex) positionMs else 0L
+            )
+        }
+        insertQueueItems(entries)
+    }
 }
 
-/**
- * Normalized Room foundation (v1).
- * Future milestones can add PlaylistEntity, PlaylistTrackCrossRef, ListeningHistoryEntity,
- * SearchHistoryEntity, SavedAlbumEntity, and FollowedArtistEntity via non-destructive
- * Migration(1, 2) referencing tracks(id).
- */
 @Database(
-    entities = [TrackEntity::class, FavoriteEntity::class],
-    version = 1,
-    exportSchema = false
+    entities = [
+        TrackEntity::class,
+        FavoriteEntity::class,
+        PlaylistEntity::class,
+        PlaylistTrackCrossRef::class,
+        ListeningHistoryEntity::class,
+        SearchHistoryEntity::class,
+        SavedAlbumEntity::class,
+        FollowedArtistEntity::class,
+        PlaybackQueueEntity::class
+    ],
+    version = 2,
+    exportSchema = true
 )
 abstract class AeriDatabase : RoomDatabase() {
     abstract fun libraryDao(): LibraryDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tracks ADD COLUMN is_local INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE tracks ADD COLUMN local_uri TEXT")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playlists` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `custom_art_uri` TEXT,
+                        `created_at_ms` INTEGER NOT NULL,
+                        `updated_at_ms` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playlist_tracks` (
+                        `playlist_id` INTEGER NOT NULL,
+                        `track_id` TEXT NOT NULL,
+                        `position` INTEGER NOT NULL,
+                        `added_at_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`playlist_id`, `track_id`),
+                        FOREIGN KEY(`playlist_id`) REFERENCES `playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`track_id`) REFERENCES `tracks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlist_id_position` ON `playlist_tracks` (`playlist_id`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_track_id` ON `playlist_tracks` (`track_id`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `listening_history` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `track_id` TEXT NOT NULL,
+                        `played_at_ms` INTEGER NOT NULL,
+                        `duration_played_ms` INTEGER NOT NULL,
+                        FOREIGN KEY(`track_id`) REFERENCES `tracks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_listening_history_track_id` ON `listening_history` (`track_id`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_listening_history_played_at_ms` ON `listening_history` (`played_at_ms`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `search_history` (
+                        `query` TEXT NOT NULL,
+                        `searched_at_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`query`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `saved_albums` (
+                        `id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `thumb_url` TEXT NOT NULL,
+                        `saved_at_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `followed_artists` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `thumb_url` TEXT NOT NULL,
+                        `followed_at_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playback_queue` (
+                        `position` INTEGER NOT NULL,
+                        `track_id` TEXT NOT NULL,
+                        `is_current` INTEGER NOT NULL,
+                        `last_position_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`position`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: AeriDatabase? = null
 
@@ -111,7 +548,10 @@ abstract class AeriDatabase : RoomDatabase() {
                     context.applicationContext,
                     AeriDatabase::class.java,
                     "aeri_library.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

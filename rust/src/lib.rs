@@ -74,9 +74,9 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeInit(
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
-            .with_tag("AeriCore"),
+            .with_tag("MixDeptCore"),
     );
-    log::info!("AeriCore Rust library initialized");
+    log::info!("MixDeptCore Rust library initialized");
 }
 
 #[no_mangle]
@@ -154,6 +154,42 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeStreamUrl(
         let visitor = API.visitor_data(&HTTP).await;
         innertube::resolve_audio(&HTTP, &vid, &visitor).await
     });
+    make_jstring(&mut env, to_json_response(res))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeStreamUrlWithQuality(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+    quality: JString,
+) -> jstring {
+    let vid = get_str(&mut env, video_id);
+    let q = get_str(&mut env, quality);
+    let res = RUNTIME.block_on(async {
+        let visitor = API.visitor_data(&HTTP).await;
+        innertube::resolve_audio_with_quality(&HTTP, &vid, &visitor, &q).await
+    });
+    make_jstring(&mut env, to_json_response(res))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeExplore(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = RUNTIME.block_on(async { ytm::explore(&API, &HTTP).await });
+    make_jstring(&mut env, to_json_response(res))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeSearchSuggestions(
+    mut env: JNIEnv,
+    _class: JClass,
+    query: JString,
+) -> jstring {
+    let q = get_str(&mut env, query);
+    let res = RUNTIME.block_on(async { ytm::search_suggestions(&API, &HTTP, &q).await });
     make_jstring(&mut env, to_json_response(res))
 }
 

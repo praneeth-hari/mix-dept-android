@@ -27,6 +27,7 @@ class SecureCookieStore(context: Context) {
         private const val SECURE_PREFS_NAME = "aeri_secure_prefs"
         private const val LEGACY_PREFS_NAME = "aeri_prefs"
         private const val KEY_ENCRYPTED_COOKIE = "ytm_cookie_enc"
+        private const val KEY_ENCRYPTED_AI_KEY = "ai_api_key_enc"
         private const val KEY_LEGACY_COOKIE = "ytm_cookie"
     }
 
@@ -94,5 +95,36 @@ class SecureCookieStore(context: Context) {
     fun clear() {
         securePrefs.edit().remove(KEY_ENCRYPTED_COOKIE).apply()
         legacyPrefs.edit().remove(KEY_LEGACY_COOKIE).apply()
+    }
+
+    fun getAiApiKey(): String? {
+        val encoded = securePrefs.getString(KEY_ENCRYPTED_AI_KEY, null) ?: return null
+        return try {
+            val combined = Base64.decode(encoded, Base64.NO_WRAP)
+            if (combined.size <= IV_LENGTH_BYTES) return null
+            val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
+            val ciphertext = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveAiApiKey(apiKey: String) {
+        if (apiKey.isBlank()) {
+            securePrefs.edit().remove(KEY_ENCRYPTED_AI_KEY).apply()
+            return
+        }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(apiKey.trim().toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
+        securePrefs.edit().putString(KEY_ENCRYPTED_AI_KEY, encoded).apply()
     }
 }

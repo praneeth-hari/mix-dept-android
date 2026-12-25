@@ -1,0 +1,57 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "8f2c1b0e1a4d5c6e7f8a9b0c1d2e3f4a",
+    "entities": [
+      {
+        "tableName": "tracks",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `album` TEXT, `duration_sec` INTEGER, `thumb_url` TEXT NOT NULL, `updated_at_ms` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          { "fieldPath": "id", "columnName": "id", "affinity": "TEXT", "notNull": true },
+          { "fieldPath": "title", "columnName": "title", "affinity": "TEXT", "notNull": true },
+          { "fieldPath": "artist", "columnName": "artist", "affinity": "TEXT", "notNull": true },
+          { "fieldPath": "album", "columnName": "album", "affinity": "TEXT", "notNull": false },
+          { "fieldPath": "durationSec", "columnName": "duration_sec", "affinity": "INTEGER", "notNull": false },
+          { "fieldPath": "thumbUrl", "columnName": "thumb_url", "affinity": "TEXT", "notNull": true },
+          { "fieldPath": "updatedAtMs", "columnName": "updated_at_ms", "affinity": "INTEGER", "notNull": true }
+        ],
+        "primaryKey": { "autoGenerate": false, "columnNames": ["id"] },
+        "indices": [],
+        "foreignKeys": []
+      },
+      {
+        "tableName": "favorites",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`track_id` TEXT NOT NULL, `added_at_ms` INTEGER NOT NULL, PRIMARY KEY(`track_id`), FOREIGN KEY(`track_id`) REFERENCES `tracks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          { "fieldPath": "trackId", "columnName": "track_id", "affinity": "TEXT", "notNull": true },
+          { "fieldPath": "addedAtMs", "columnName": "added_at_ms", "affinity": "INTEGER", "notNull": true }
+        ],
+        "primaryKey": { "autoGenerate": false, "columnNames": ["track_id"] },
+        "indices": [
+          {
+            "name": "index_favorites_added_at_ms",
+            "unique": false,
+            "columnNames": ["added_at_ms"],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_favorites_added_at_ms` ON `${TABLE_NAME}` (`added_at_ms`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "tracks",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": ["track_id"],
+            "referencedColumns": ["id"]
+          }
+        ]
+      }
+    ],
+    "views": [],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '8f2c1b0e1a4d5c6e7f8a9b0c1d2e3f4a')"
+    ]
+  }
+}

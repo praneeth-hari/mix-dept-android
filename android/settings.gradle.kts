@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "AeriMobile"
+rootProject.name = "MixDeptMobile"
 include(":app")

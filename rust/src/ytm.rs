@@ -47,6 +47,8 @@ pub struct BrowseDto {
     pub subtitle: String,
     pub thumb_url: String,
     pub tracks: Vec<TrackDto>,
+    pub shelves: Vec<ShelfDto>,
+    pub radio_playlist_id: Option<String>,
 }
 
 fn runs_text(v: &Value) -> String {
@@ -330,6 +332,50 @@ pub(crate) fn parse_search_response(resp: &Value) -> Vec<ShelfDto> {
     shelves
 }
 
+pub async fn explore(api: &YtmApi, http: &reqwest::Client) -> anyhow::Result<HomeDto> {
+    let resp = api
+        .call(http, "browse", json!({ "browseId": "FEmusic_explore" }))
+        .await?;
+    Ok(parse_home_response(&resp))
+}
+
+pub async fn search_suggestions(
+    api: &YtmApi,
+    http: &reqwest::Client,
+    query: &str,
+) -> anyhow::Result<Vec<String>> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let resp = api
+        .call(
+            http,
+            "music/get_search_suggestions",
+            json!({ "input": query }),
+        )
+        .await?;
+    Ok(parse_search_suggestions(&resp))
+}
+
+pub(crate) fn parse_search_suggestions(resp: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(contents) = resp["contents"].as_array() else {
+        return out;
+    };
+    for sec in contents {
+        let Some(items) = sec["searchSuggestionsSectionRenderer"]["contents"].as_array() else {
+            continue;
+        };
+        for it in items {
+            let txt = runs_text(&it["searchSuggestionRenderer"]["suggestion"]);
+            if !txt.is_empty() && !out.contains(&txt) {
+                out.push(txt);
+            }
+        }
+    }
+    out
+}
+
 pub async fn browse(api: &YtmApi, http: &reqwest::Client, browse_id: &str) -> anyhow::Result<BrowseDto> {
     let resp = api.call(http, "browse", json!({ "browseId": browse_id })).await?;
     Ok(parse_browse_response(&resp))
@@ -337,23 +383,34 @@ pub async fn browse(api: &YtmApi, http: &reqwest::Client, browse_id: &str) -> an
 
 pub(crate) fn parse_browse_response(resp: &Value) -> BrowseDto {
     let header = &resp["header"]["musicDetailHeaderRenderer"];
+    let immersive = &resp["header"]["musicImmersiveHeaderRenderer"];
     let title = if !header.is_null() {
         runs_text(&header["title"])
     } else {
-        runs_text(&resp["header"]["musicImmersiveHeaderRenderer"]["title"])
+        runs_text(&immersive["title"])
     };
     let subtitle = if !header.is_null() {
         runs_text(&header["subtitle"])
     } else {
-        runs_text(&resp["header"]["musicImmersiveHeaderRenderer"]["description"])
+        runs_text(&immersive["description"])
     };
     let thumb_url = if !header.is_null() {
         best_thumb(&header["thumbnail"]["croppedSquareThumbnailRenderer"]["thumbnail"])
     } else {
-        best_thumb(&resp["header"]["musicImmersiveHeaderRenderer"]["thumbnail"]["musicThumbnailRenderer"]["thumbnail"])
+        best_thumb(&immersive["thumbnail"]["musicThumbnailRenderer"]["thumbnail"])
     };
+    let radio_playlist_id = immersive["startRadioButton"]["buttonRenderer"]["navigationEndpoint"]
+        ["watchEndpoint"]["playlistId"]
+        .as_str()
+        .or_else(|| {
+            immersive["playButton"]["buttonRenderer"]["navigationEndpoint"]["watchEndpoint"]
+                ["playlistId"]
+                .as_str()
+        })
+        .map(str::to_owned);
 
     let mut tracks = Vec::new();
+    let mut shelves = Vec::new();
     let sections = resp["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"]
         .as_array()
         .or_else(|| {
@@ -379,6 +436,36 @@ pub(crate) fn parse_browse_response(resp: &Value) -> BrowseDto {
                 tracks.push(t);
             }
         }
+
+        let carousel = &sec["musicCarouselShelfRenderer"];
+        if !carousel.is_null() {
+            let shelf_title = runs_text(
+                &carousel["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"],
+            );
+            let mut shelf_tracks = Vec::new();
+            let mut shelf_cards = Vec::new();
+            if let Some(citems) = carousel["contents"].as_array() {
+                for it in citems {
+                    if let Some(t) = parse_list_item(it) {
+                        shelf_tracks.push(t);
+                    } else if let Some((t, c)) = parse_two_row_card(it) {
+                        if let Some(t) = t {
+                            shelf_tracks.push(t);
+                        }
+                        if let Some(c) = c {
+                            shelf_cards.push(c);
+                        }
+                    }
+                }
+            }
+            if !shelf_tracks.is_empty() || !shelf_cards.is_empty() {
+                shelves.push(ShelfDto {
+                    title: shelf_title,
+                    tracks: shelf_tracks,
+                    cards: shelf_cards,
+                });
+            }
+        }
     }
 
     BrowseDto {
@@ -386,6 +473,8 @@ pub(crate) fn parse_browse_response(resp: &Value) -> BrowseDto {
         subtitle,
         thumb_url,
         tracks,
+        shelves,
+        radio_playlist_id,
     }
 }
 
@@ -673,5 +762,64 @@ mod tests {
         assert!(parse_search_response(&empty).is_empty());
         assert!(parse_browse_response(&empty).tracks.is_empty());
         assert!(parse_radio_response(&empty).is_empty());
+        assert!(parse_search_suggestions(&empty).is_empty());
+    }
+
+    #[test]
+    fn parses_search_suggestions_and_artist_shelves() {
+        let sug_fixture = json!({
+            "contents": [{
+                "searchSuggestionsSectionRenderer": {
+                    "contents": [
+                        { "searchSuggestionRenderer": { "suggestion": { "runs": [{ "text": "daft punk" }] } } },
+                        { "searchSuggestionRenderer": { "suggestion": { "runs": [{ "text": "daft punk" }] } } },
+                        { "searchSuggestionRenderer": { "suggestion": { "runs": [{ "text": "daft punk discovery" }] } } }
+                    ]
+                }
+            }]
+        });
+        let sugs = parse_search_suggestions(&sug_fixture);
+        assert_eq!(sugs, vec!["daft punk", "daft punk discovery"]);
+
+        let artist_fixture = json!({
+            "header": {
+                "musicImmersiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Daft Punk" }] },
+                    "description": { "runs": [{ "text": "French electronic duo" }] },
+                    "startRadioButton": { "buttonRenderer": { "navigationEndpoint": { "watchEndpoint": { "playlistId": "RDEM_dp" } } } }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Albums" }] } } },
+                                            "contents": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Homework" }] },
+                                                    "subtitle": { "runs": [{ "text": "1997" }] },
+                                                    "thumbnailRenderer": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [{ "url": "https://img/hw.jpg" }] } } },
+                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_hw" } }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let artist = parse_browse_response(&artist_fixture);
+        assert_eq!(artist.title, "Daft Punk");
+        assert_eq!(artist.radio_playlist_id.as_deref(), Some("RDEM_dp"));
+        assert_eq!(artist.shelves.len(), 1);
+        assert_eq!(artist.shelves[0].title, "Albums");
+        assert_eq!(artist.shelves[0].cards[0].id, "MPREb_hw");
     }
 }

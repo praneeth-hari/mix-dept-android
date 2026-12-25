@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MIX DEPT — Android Music Player</title>
+  <meta name="description" content="MIX DEPT is an independent Android music streaming and local audio player built with Kotlin, Jetpack Compose, Media3, and Rust." />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a href="./" class="brand">
+        <svg width="28" height="28" viewBox="0 0 108 108" aria-hidden="true">
+          <rect width="108" height="108" rx="24" fill="#141419"/>
+          <path fill="#FF4E45" d="M54,24C37.43,24 24,37.43 24,54s13.43,30 30,30 30,-13.43 30,-30S70.57,24 54,24zM64,45h-6.5v16.2c0,3.2 -2.6,5.8 -5.8,5.8s-5.8,-2.6 -5.8,-5.8 2.6,-5.8 5.8,-5.8c0.9,0 1.76,0.2 2.52,0.57V38.5H64V45z"/>
+        </svg>
+        <span>MIX DEPT</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#audio">Audio</a>
+        <a href="#download">Download</a>
+        <a href="#obtainium">Obtainium</a>
+        <a href="./privacy.html">Privacy</a>
+        <a href="https://github.com/praneeth-hari/mix-dept-android" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. Hero & 2. Product Introduction -->
+    <section class="hero" style="border-top:none;">
+      <div>
+        <span class="badge">Android • ARM64 • Open Source</span>
+        <h1>Music playback, built for Android.</h1>
+        <p>
+          <strong>MIX DEPT</strong> is an independent Android music player combining YouTube Music discovery,
+          synchronized LRCLib lyrics, a native Rust core, Room-backed playlists, and local device audio
+          in a fast Jetpack Compose interface.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#download">Get MIX DEPT</a>
+          <a class="btn btn-secondary" href="https://github.com/praneeth-hari/mix-dept-android" target="_blank" rel="noopener">View Source on GitHub</a>
+        </div>
+      </div>
+
+      <!-- Vector product visual (honest architectural representation, not a fake screenshot) -->
+      <div class="hero-visual" aria-label="MIX DEPT player visual">
+        <svg viewBox="0 0 360 320" width="100%" role="img" aria-label="MIX DEPT Now Playing concept illustration">
+          <rect width="360" height="320" rx="20" fill="#101015"/>
+          <rect x="85" y="24" width="190" height="145" rx="16" fill="#1D1D26" stroke="rgba(255,255,255,0.08)"/>
+          <circle cx="180" cy="96" r="42" fill="#FF4E45" opacity="0.22"/>
+          <circle cx="180" cy="96" r="24" fill="#FF4E45"/>
+          <rect x="44" y="190" width="160" height="14" rx="7" fill="#F5F5F7"/>
+          <rect x="44" y="212" width="110" height="10" rx="5" fill="#7D7D8C"/>
+          <rect x="44" y="242" width="272" height="6" rx="3" fill="#2A2A35"/>
+          <rect x="44" y="242" width="165" height="6" rx="3" fill="#FF4E45"/>
+          <circle cx="209" cy="245" r="7" fill="#FF4E45"/>
+          <circle cx="115" cy="282" r="14" fill="#1D1D26"/>
+          <circle cx="180" cy="282" r="22" fill="#FF4E45"/>
+          <polygon points="175,273 175,291 190,282" fill="#FFFFFF"/>
+          <circle cx="245" cy="282" r="14" fill="#1D1D26"/>
+        </svg>
+      </div>
+    </section>
+
+    <!-- 3-9. Feature Universe -->
+    <section id="features">
+      <div class="section-head">
+        <h2>Core Capabilities</h2>
+        <p>Every feature listed below is implemented in the Android &amp; Rust codebase — no mockups or placeholder screens.</p>
+      </div>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Music Discovery</h3>
+          <ul>
+            <li>Personalized Home shelves &amp; mood/genre chips</li>
+            <li>Explore &amp; Charts feed</li>
+            <li>Debounced autocomplete search &amp; voice search</li>
+            <li>Rich Artist pages (albums, singles, radio, follow)</li>
+            <li>Deep links for <code>mixdept://</code> &amp; Music URLs</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Advanced Music Player</h3>
+          <ul>
+            <li>Media3 ExoPlayer + <code>MediaLibraryService</code></li>
+            <li>HLS &amp; progressive stream routing with retry backoff</li>
+            <li>Full queue: Play Next, Reorder, Clear, Restore</li>
+            <li>Shuffle, Repeat Off/All/One, Speed (0.75x–1.5x)</li>
+            <li>Sleep timer, Android Auto, Widget &amp; QS Tile</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Library &amp; Playlists</h3>
+          <ul>
+            <li>Room v2 SQLite database with safe migrations</li>
+            <li>Create, edit, duplicate, sort &amp; reorder playlists</li>
+            <li>M3U8 &amp; JSON playlist import, export &amp; share</li>
+            <li>Liked Songs with multi-select bulk actions</li>
+            <li>Listening history, saved albums &amp; followed artists</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Lyrics Experience</h3>
+          <ul>
+            <li>Synced LRC &amp; plain lyrics via LRCLib</li>
+            <li>Auto-scrolling &amp; tap-to-seek timestamps</li>
+            <li>Manual sync offset adjustment (&plusmn;500 ms)</li>
+            <li>Manual lyrics lookup &amp; shareable snippets</li>
+            <li>Optional AI translation (with BYO API key)</li>
+          </ul>
+        </div>
+        <div class="card" id="audio">
+          <h3>Audio Customization</h3>
+          <ul>
+            <li>Hardware Equalizer presets (Normal, Flat, Bass Boost, Vocal, Treble)</li>
+            <li>Hardware Bass Boost &amp; Loudness Normalization</li>
+            <li>Configurable Media3 <code>SimpleCache</code> limit</li>
+            <li>Strict Wi-Fi-only streaming enforcement</li>
+            <li>Dark, Light, Material You &amp; Album-Art themes</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Stats &amp; Local Audio</h3>
+          <ul>
+            <li>Total listening time, 30-day total &amp; streaks</li>
+            <li>Top tracks, top artists &amp; shareable Recap</li>
+            <li>Discovery vs. Familiar personalized mixes</li>
+            <li><code>MediaStore</code> local audio file scanning &amp; playback</li>
+            <li>Optional BYO-key AI curation assistant</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10. Download & 12. Release History -->
+    <section id="download">
+      <div class="section-head">
+        <h2>Download MIX DEPT</h2>
+        <p>Signed release APKs are distributed exclusively through GitHub Releases for Android ARM64 (<code>arm64-v8a</code>, Android 8.0+).</p>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Latest Release Status</h3>
+          <p id="release-status">
+            <strong>Target Release:</strong> <code>v0.1.0</code> (Release Candidate prepared — awaiting owner signing key setup &amp; tag push).
+          </p>
+          <p style="margin-top:10px;">
+            32-bit (<code>armeabi-v7a</code>) devices are not supported in this release.
+          </p>
+          <div class="cta-row" style="margin-top:18px;">
+            <a class="btn btn-primary" href="https://github.com/praneeth-hari/mix-dept-android/releases" target="_blank" rel="noopener">GitHub Releases</a>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Release History</h3>
+          <ul>
+            <li><strong>v0.1.0 (Initial Public Preparation)</strong> — Milestones 1–6 complete: Room v2 library &amp; playlists, Media3 background playback, Equalizer presets, Wi-Fi-only enforcement, LRCLib synced lyrics, local MediaStore playback, Widget, QS Tile &amp; Android Auto.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 11. Obtainium Installation Guide -->
+    <section id="obtainium">
+      <div class="section-head">
+        <h2>Install &amp; Update with Obtainium</h2>
+        <p>Track MIX DEPT releases directly from GitHub without an app store once the first signed release is published.</p>
+      </div>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div>Install <a href="https://github.com/ImranR98/Obtainium" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;">Obtainium</a> on your Android device.</div>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <div>Tap <strong>Add App</strong> and paste <code>https://github.com/praneeth-hari/mix-dept-android</code>.</div>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <div>Obtainium automatically detects the signed <code>mix-dept-arm64-v8a.apk</code> asset on each semantic release tag (<code>v*</code>) and notifies you of updates.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 13. Privacy & 14. Open Source Licenses & 15. Contact -->
+    <section id="privacy">
+      <div class="section-head">
+        <h2>Privacy, Licenses &amp; Support</h2>
+        <p>MIX DEPT stores your library locally on your device and never sells or tracks your listening data.</p>
+      </div>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Privacy Policy</h3>
+          <p>
+            Listening history, playlists, and favorites stay in your device's Room database. Optional YouTube Music cookies and AI API keys are encrypted with Android Keystore AES-256-GCM.
+          </p>
+          <p style="margin-top:12px;">
+            <a href="./privacy.html" style="color:var(--accent);font-weight:600;">Read Full Privacy Policy &rarr;</a>
+          </p>
+        </div>
+        <div class="card">
+          <h3>Open-Source Licenses</h3>
+          <ul>
+            <li>AndroidX Media3, Compose, Room, DataStore (Apache 2.0)</li>
+            <li>Coil Image Loader (Apache 2.0)</li>
+            <li>Rust reqwest, tokio, serde, jni (MIT / Apache 2.0)</li>
+            <li>Lyrics metadata via LRCLib</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Contact &amp; Support</h3>
+          <p>Report bugs, request features, or verify release checksums on GitHub.</p>
+          <p style="margin-top:12px;">
+            <a href="https://github.com/praneeth-hari/mix-dept-android/issues" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;">Open GitHub Issues &rarr;</a>
+          </p>
+        </div>
+      </div>
+      <div class="notice">
+        <strong>Independent Project Disclaimer:</strong> MIX DEPT is an independent, open-source project and is not affiliated with, endorsed by, or sponsored by YouTube, Google, Spotify, or Apple Music.
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-grid">
+      <span>MIX DEPT • Package ID: <code>app.aeri.mobile</code></span>
+      <span>
+        <a href="./privacy.html">Privacy Policy</a> &nbsp;•&nbsp;
+        <a href="https://github.com/praneeth-hari/mix-dept-android" target="_blank" rel="noopener">GitHub Repository</a>
+      </span>
+    </div>
+  </footer>
+  <script src="./app.js"></script>
+</body>
+</html>

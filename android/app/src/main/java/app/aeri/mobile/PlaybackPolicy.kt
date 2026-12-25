@@ -32,8 +32,12 @@ object PlaybackPolicy {
         httpStatusCode: Int?,
         isNetworkIo: Boolean,
         attempt: Int,
-        maxRetries: Int = DEFAULT_MAX_RETRIES
+        maxRetries: Int = DEFAULT_MAX_RETRIES,
+        isWifiOnlyBlocked: Boolean = false
     ): PlaybackFailureAction {
+        if (isWifiOnlyBlocked) {
+            return PlaybackFailureAction.FATAL
+        }
         if (isHlsCached && !alreadyHls) {
             return PlaybackFailureAction.SWITCH_TO_HLS
         }

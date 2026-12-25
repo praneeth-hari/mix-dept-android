@@ -126,14 +126,19 @@ async fn player_with(
     Ok(resp)
 }
 
-fn pick_audio(resp: &Value, client: &Client) -> Option<ResolvedStream> {
+fn pick_audio(resp: &Value, client: &Client, quality: &str) -> Option<ResolvedStream> {
     let formats = resp["streamingData"]["adaptiveFormats"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
 
-    // Prefer Opus (251), then AAC-LC (140), then HE-AAC (139).
-    for &itag in &[251u64, 140, 139] {
+    let order: &[u64] = match quality {
+        "low" => &[139u64, 140, 251],
+        "standard" => &[140u64, 139, 251],
+        _ => &[251u64, 140, 139],
+    };
+
+    for &itag in order {
         if let Some(f) = audio_format(formats, itag) {
             if let Some(url) = f["url"].as_str() {
                 let bitrate = f["averageBitrate"]
@@ -184,13 +189,22 @@ pub async fn resolve_audio(
     video_id: &str,
     visitor_data: &str,
 ) -> anyhow::Result<ResolvedStream> {
+    resolve_audio_with_quality(http, video_id, visitor_data, "auto").await
+}
+
+pub async fn resolve_audio_with_quality(
+    http: &reqwest::Client,
+    video_id: &str,
+    visitor_data: &str,
+    quality: &str,
+) -> anyhow::Result<ResolvedStream> {
     match player_with(http, video_id, visitor_data, &VISIONOS).await {
-        Ok(resp) => pick_audio(&resp, &VISIONOS)
+        Ok(resp) => pick_audio(&resp, &VISIONOS, quality)
             .ok_or_else(|| anyhow::anyhow!("No audio stream in visionOS response")),
         Err(vision_err) => {
             // Fallback to iOS Producer (handles Made for Kids tracks).
             if let Ok(resp) = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await {
-                if let Some(stream) = pick_audio(&resp, &IOS_PRODUCER) {
+                if let Some(stream) = pick_audio(&resp, &IOS_PRODUCER, quality) {
                     return Ok(stream);
                 }
             }
