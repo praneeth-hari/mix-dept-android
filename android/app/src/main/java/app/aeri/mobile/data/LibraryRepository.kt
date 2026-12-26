@@ -3,6 +3,7 @@ package app.aeri.mobile.data
 import android.content.Context
 import android.webkit.CookieManager
 import app.aeri.mobile.Track
+import app.aeri.mobile.textOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -44,6 +45,18 @@ data class FollowedArtist(
     val name: String,
     val thumbUrl: String,
     val followedAtMs: Long
+)
+
+internal fun TrackEntity.toTrack() = Track(
+    id = id,
+    title = title,
+    artist = artist,
+    // Versions up to 0.1.2 saved a missing album as the word "null".
+    album = album.takeUnless { it == "null" },
+    durationSec = durationSec,
+    thumbUrl = thumbUrl,
+    isLocal = isLocal,
+    localUri = localUri
 )
 
 class LibraryRepository(context: Context) {
@@ -109,7 +122,7 @@ class LibraryRepository(context: Context) {
                             id = o.getString("id"),
                             title = o.getString("title"),
                             artist = o.optString("artist", ""),
-                            album = o.optString("album", "").ifEmpty { null },
+                            album = o.textOrNull("album"),
                             durationSec = if (o.has("durationSec") && !o.isNull("durationSec")) {
                                 o.optInt("durationSec")
                             } else {
@@ -296,17 +309,6 @@ class LibraryRepository(context: Context) {
         } catch (_: Exception) {
         }
     }
-
-    private fun TrackEntity.toTrack() = Track(
-        id = id,
-        title = title,
-        artist = artist,
-        album = album,
-        durationSec = durationSec,
-        thumbUrl = thumbUrl,
-        isLocal = isLocal,
-        localUri = localUri
-    )
 
     private fun Track.toEntity(now: Long) = TrackEntity(
         id = id,

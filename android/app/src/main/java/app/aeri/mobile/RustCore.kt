@@ -72,6 +72,10 @@ data class LyricsData(
     val lines: List<LyricLine>
 )
 
+/** Text that may be missing. Android's optString turns a JSON null into the word "null". */
+internal fun JSONObject.textOrNull(key: String): String? =
+    if (isNull(key)) null else optString(key, "").ifEmpty { null }
+
 internal object RustJsonParser {
     fun unwrap(raw: String): JSONObject {
         val root = JSONObject(raw)
@@ -115,11 +119,11 @@ object RustCore {
 
     private fun unwrap(raw: String): JSONObject = RustJsonParser.unwrap(raw)
 
-    private fun parseTrack(obj: JSONObject): Track = Track(
+    internal fun parseTrack(obj: JSONObject): Track = Track(
         id = obj.getString("id"),
         title = obj.getString("title"),
         artist = obj.optString("artist", ""),
-        album = obj.optString("album", "").ifEmpty { null },
+        album = obj.textOrNull("album"),
         durationSec = if (obj.isNull("duration_sec")) null else obj.optInt("duration_sec"),
         thumbUrl = obj.optString("thumb_url", "")
     )
@@ -221,7 +225,10 @@ object RustCore {
     }
 
     suspend fun browse(browseId: String): BrowseData = withContext(Dispatchers.IO) {
-        val data = unwrap(nativeBrowse(browseId)).getJSONObject("data")
+        parseBrowse(unwrap(nativeBrowse(browseId)).getJSONObject("data"))
+    }
+
+    internal fun parseBrowse(data: JSONObject): BrowseData {
         val arr = data.optJSONArray("tracks")
         val tracks = buildList {
             if (arr != null) {
@@ -238,14 +245,13 @@ object RustCore {
                 }
             }
         }
-        val radioPid = data.optString("radio_playlist_id", "").ifEmpty { null }
-        BrowseData(
+        return BrowseData(
             title = data.optString("title", ""),
             subtitle = data.optString("subtitle", ""),
             thumbUrl = data.optString("thumb_url", ""),
             tracks = tracks,
             shelves = shelves,
-            radioPlaylistId = radioPid
+            radioPlaylistId = data.textOrNull("radio_playlist_id")
         )
     }
 
