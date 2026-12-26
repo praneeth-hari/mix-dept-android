@@ -31,6 +31,8 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -77,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import app.aeri.mobile.ArtistRef
+import app.aeri.mobile.cast.CastStatus
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.PlayerLayout
 import app.aeri.mobile.playback.PlaybackControls
@@ -121,7 +124,9 @@ fun PlayerScreen(
     }
     val alone = lyricsOnly || pictureOnly
     BackHandler(alone) { lyricsOnly = false; pictureOnly = false }
-    LaunchedEffect(track.id, track.title, fullyOpen) { if (fullyOpen) actions.player.findVideo(track) }
+    // Videos play on this phone only.
+    val onPhone = actions.player.castStatus.collectAsStateWithLifecycle().value !is CastStatus.On
+    LaunchedEffect(track.id, track.title, fullyOpen, onPhone) { if (fullyOpen && onPhone) actions.player.findVideo(track) }
 
     Box(Modifier.fillMaxSize().background(Mix.colors.background)) {
         if (settings.artworkBackdrop) {
@@ -133,7 +138,7 @@ fun PlayerScreen(
                     MixIconButton(Icons.Rounded.KeyboardArrowDown, "Close player", onClose, size = 30.dp)
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         // On the Song page the title is already large below the cover.
-                        if (pager.currentPage == 0) VideoSwitch(state) else {
+                        if (pager.currentPage == 0) { if (onPhone) VideoSwitch(state) } else {
                             Text(track.title, style = Mix.type.titleSmall, color = Mix.colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(track.artist, style = Mix.type.bodySmall, color = Mix.colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -338,8 +343,10 @@ private fun Extras(settings: AppSettings) {
     val loop by PlaybackControls.abLoop.collectAsStateWithLifecycle()
     var sheet by remember { mutableStateOf<PlayerSheet?>(null) }
     val speed = preference?.speed ?: settings.playbackSpeed
+    // A TV plays at its own speed and with its own sound settings.
+    val casting = player.castStatus.collectAsStateWithLifecycle().value !is CastStatus.Off
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        MixIconButton(Icons.Rounded.Speed, "Speed, ${speedLabel(speed)}", { sheet = PlayerSheet.SPEED }, active = speed != 1f, size = 22.dp)
+        MixIconButton(Icons.Rounded.Speed, "Speed, ${speedLabel(speed)}", { sheet = PlayerSheet.SPEED }, active = speed != 1f, enabled = !casting, size = 22.dp)
         MixIconButton(Icons.Rounded.Bedtime, "Sleep timer", { sheet = PlayerSheet.SLEEP }, active = deadline != null || atEnd, size = 22.dp)
         Box(
             Modifier.size(48.dp)
@@ -359,17 +366,20 @@ private fun Extras(settings: AppSettings) {
                 color = if (loop != null) Mix.colors.accent else Mix.colors.text
             )
         }
+        MixIconButton(if (casting) Icons.Rounded.CastConnected else Icons.Rounded.Cast, "Play on a TV or speaker", { sheet = PlayerSheet.CAST }, active = casting, size = 22.dp)
         MixIconButton(
             Icons.Rounded.GraphicEq, "Sound", { sheet = PlayerSheet.SOUND },
-            active = preference?.eqPreset != null || (preference?.gainDb ?: 0f) != 0f || settings.equalizerEnabled, size = 22.dp
+            active = preference?.eqPreset != null || (preference?.gainDb ?: 0f) != 0f || settings.equalizerEnabled,
+            enabled = !casting, size = 22.dp
         )
     }
     when (sheet) {
         PlayerSheet.SPEED -> SpeedSheet(settings, preference) { sheet = null }
         PlayerSheet.SLEEP -> SleepSheet { sheet = null }
         PlayerSheet.SOUND -> SoundSheet(settings, preference) { sheet = null }
+        PlayerSheet.CAST -> CastSheet { sheet = null }
         null -> Unit
     }
 }
 
-private enum class PlayerSheet { SPEED, SLEEP, SOUND }
+private enum class PlayerSheet { SPEED, SLEEP, SOUND, CAST }

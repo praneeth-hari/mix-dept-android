@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aeri.mobile.cast.CastStatus
 import app.aeri.mobile.state.PlayerState
 import app.aeri.mobile.state.PlayerViewModel
 import app.aeri.mobile.ui.components.Artwork
@@ -97,7 +98,11 @@ fun MiniPlayer(state: PlayerState, player: PlayerViewModel, onExpand: () -> Unit
                 Artwork(track.thumbUrl, Modifier.size(42.dp), px = 160, shape = Radius.art)
                 Column(Modifier.padding(horizontal = 12.dp)) {
                     Text(track.title, style = Mix.type.titleSmall, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, style = Mix.type.bodySmall, color = colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val tv = (player.castStatus.collectAsStateWithLifecycle().value as? CastStatus.On)?.device?.name
+                    Text(
+                        if (tv != null) "Playing on $tv" else track.artist, style = Mix.type.bodySmall,
+                        color = if (tv != null) colors.accent else colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
             PlayPause(state, player::togglePlay)

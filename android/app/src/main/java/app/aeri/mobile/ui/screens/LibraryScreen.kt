@@ -3,7 +3,9 @@ package app.aeri.mobile.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,11 +23,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Checklist
@@ -46,6 +51,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +63,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
@@ -67,9 +75,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.Card
 import app.aeri.mobile.Track
 import app.aeri.mobile.data.PlaylistSummary
+import app.aeri.mobile.domain.SmartPlaylist
 import app.aeri.mobile.playback.PlayingFrom
 import app.aeri.mobile.state.Route
 import app.aeri.mobile.ui.LocalActions
+import app.aeri.mobile.ui.LocalHiddenSongs
 import app.aeri.mobile.ui.TrackMenuContext
 import app.aeri.mobile.ui.components.Artwork
 import app.aeri.mobile.ui.components.CardListRow
@@ -87,6 +97,7 @@ import app.aeri.mobile.ui.components.PillButton
 import app.aeri.mobile.ui.components.PillStyle
 import app.aeri.mobile.ui.components.PlaylistDialog
 import app.aeri.mobile.ui.components.RowSkeleton
+import app.aeri.mobile.ui.components.SectionHeader
 import app.aeri.mobile.ui.components.SheetAction
 import app.aeri.mobile.ui.components.TrackRow
 import app.aeri.mobile.ui.components.cardFallback
@@ -97,6 +108,7 @@ import app.aeri.mobile.ui.components.reorderRow
 import app.aeri.mobile.ui.components.songCount
 import app.aeri.mobile.ui.rememberMessages
 import app.aeri.mobile.ui.theme.Mix
+import app.aeri.mobile.ui.theme.Radius
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -201,9 +213,79 @@ private fun PlaylistList(query: String, onCreate: () -> Unit) {
             all.isEmpty() -> item {
                 MessageState(Icons.AutoMirrored.Rounded.QueueMusic, "No playlists yet", "Make one from songs you like, or bring one in from another app.", action = "New playlist", onAction = onCreate)
             }
-            shown.isEmpty() -> item { NoMatches(query) }
+            shown.isEmpty() && SmartPlaylist.entries.none { it.label.contains(query.trim(), true) } -> item { NoMatches(query) }
         }
         items(shown, key = { it.id }) { p -> PlaylistRow(p) { actions.nav.open(Route.Playlist(p.id)) } }
+        val smart = SmartPlaylist.entries.filter { it.label.contains(query.trim(), true) }
+        if (smart.isNotEmpty()) item(key = "smart") { SectionHeader("Smart playlists", subtitle = "Fill themselves from what you play") }
+        items(smart, key = { it.name }) { kind ->
+            Row(
+                Modifier.fillMaxWidth().pressable({ actions.nav.open(Route.Smart(kind)) }, scale = 0.985f).heightIn(min = 72.dp).padding(horizontal = PagePadding),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SmartCover(kind, Modifier.size(56.dp))
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(kind.label, style = Mix.type.titleSmall, color = Mix.colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(kind.detail, style = Mix.type.bodySmall, color = Mix.colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartCover(kind: SmartPlaylist, modifier: Modifier) {
+    val icon = when (kind) {
+        SmartPlaylist.TOP_MONTH -> Icons.AutoMirrored.Rounded.TrendingUp
+        SmartPlaylist.NOT_LATELY -> Icons.Rounded.FavoriteBorder
+        SmartPlaylist.ADDED_WEEK -> Icons.Rounded.LibraryAdd
+        SmartPlaylist.FORGOTTEN -> Icons.Rounded.History
+        SmartPlaylist.TOP_EVER -> Icons.Rounded.EmojiEvents
+    }
+    val accent = Mix.colors.accent
+    Box(modifier.clip(Radius.art).background(Brush.linearGradient(listOf(accent, accent.copy(alpha = 0.45f)))), contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = Mix.colors.onAccent)
+    }
+}
+
+/** A playlist that fills itself. Its songs can be played, or kept as an ordinary playlist. */
+@Composable
+fun SmartPlaylistScreen(kind: SmartPlaylist) {
+    val actions = LocalActions.current
+    val loaded by remember(kind) { actions.library.smartPlaylist(kind) }.collectAsStateWithLifecycle(null)
+    val hidden = LocalHiddenSongs.current
+    val tracks = loaded.orEmpty().filter { it.id !in hidden }
+    val from = PlayingFrom("smart:${kind.name}", "playlist", kind.label)
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("", actions.nav::back) {
+            if (tracks.isNotEmpty()) {
+                MixIconButton(Icons.AutoMirrored.Rounded.QueueMusic, "Add all to queue", { actions.player.addToQueue(tracks) })
+                MixIconButton(Icons.AutoMirrored.Rounded.PlaylistAdd, "Save as a playlist", { actions.library.createPlaylist(kind.label, tracks = tracks) })
+            }
+        }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(LocalBottomSpace.current)) {
+            item(key = "header") {
+                Column(Modifier.fillMaxWidth().padding(PagePadding)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SmartCover(kind, Modifier.size(112.dp))
+                        Spacer(Modifier.width(16.dp))
+                        Column {
+                            Text(kind.label, style = Mix.type.headlineSmall, color = Mix.colors.text, modifier = Modifier.semantics { heading() })
+                            Text(kind.detail, style = Mix.type.bodySmall, color = Mix.colors.secondary, modifier = Modifier.padding(vertical = 4.dp))
+                            if (tracks.isNotEmpty()) Text(listFacts(tracks), style = Mix.type.bodySmall, color = Mix.colors.secondary)
+                        }
+                    }
+                    if (tracks.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        PlayPauseButton(from, { actions.player.playAll(tracks, from = from) }, Modifier.weight(1f))
+                        PillButton("Shuffle", { actions.player.playAll(tracks, shuffle = true, from = from) }, Modifier.weight(1f), Icons.Rounded.Shuffle)
+                    }
+                }
+            }
+            if (loaded == null) item { RowSkeleton() }
+            else if (tracks.isEmpty()) item { MessageState(Icons.AutoMirrored.Rounded.QueueMusic, "Nothing here yet", kind.empty) }
+            items(tracks, key = { it.id }) { t -> TrackRow(t, { actions.player.play(t, tracks, from = from) }) }
+        }
     }
 }
 

@@ -9,6 +9,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -90,6 +92,7 @@ import app.aeri.mobile.data.PlayerLayout
 import app.aeri.mobile.data.ThemeMode
 import app.aeri.mobile.lyrics.Romanizer
 import app.aeri.mobile.state.Route
+import app.aeri.mobile.state.backupFacts
 import app.aeri.mobile.state.dataOrNull
 import app.aeri.mobile.system.AeriQuickSettingsTile
 import app.aeri.mobile.system.AeriWidgetProvider
@@ -114,6 +117,11 @@ import app.aeri.mobile.ui.rememberMessages
 import app.aeri.mobile.ui.theme.Accent
 import app.aeri.mobile.ui.theme.Mix
 import app.aeri.mobile.ui.theme.Radius
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -121,13 +129,13 @@ enum class SettingsGroup(val label: String, val detail: String, val icon: ImageV
     GENERAL("General", "Row size, widget, quick tile, music links", Icons.Rounded.Smartphone),
     APPEARANCE("Appearance", "Theme, accent color, motion", Icons.Rounded.Palette),
     PLAYER("Player", "Now Playing layout and backdrop", Icons.Rounded.PlayCircle),
-    PLAYBACK("Playback", "Autoplay, speed, fades, long tracks", Icons.Rounded.Tune),
+    PLAYBACK("Playback", "Autoplay, speed, crossfade, long tracks", Icons.Rounded.Tune),
     SOUND("Sound", "Volume leveling, balance, reverb", Icons.Rounded.GraphicEq),
     EQUALIZER("Equalizer", "10 bands, presets, bass", Icons.Rounded.Equalizer),
     LYRICS("Lyrics", "Text size, romanizing, translation", Icons.Rounded.Lyrics),
     CONTENT("Content", "Country, Home sections, hidden songs", Icons.Rounded.Public),
     NETWORK("Network", "Streaming quality, Wi-Fi only", Icons.Rounded.Wifi),
-    LIBRARY("Library", "Music on this phone", Icons.Rounded.LibraryMusic),
+    LIBRARY("Library", "Backup, restore, music on this phone", Icons.Rounded.LibraryMusic),
     NOTIFICATIONS("Notifications", "Playback controls", Icons.Rounded.Notifications),
     PRIVACY("Privacy", "History and searches", Icons.Rounded.PrivacyTip),
     STORAGE("Storage", "Streaming cache", Icons.Rounded.SdStorage),
@@ -284,6 +292,8 @@ private fun Playback(s: AppSettings) {
     val set = LocalActions.current.library::updateSettings
     SwitchRow("Autoplay similar songs", "Keeps music going when the queue runs out", s.autoplay, { v -> set { it.setAutoplay(v) } })
     SliderRow("Speed", s.playbackSpeed, 0.5f..2f, ::speedLabel, { v -> set { it.setPlaybackSpeed((v * 20).roundToInt() / 20f) } }, detail = "Songs with their own speed keep it")
+    SliderRow("Crossfade", s.crossfadeSeconds.toFloat(), 0f..12f, { if (it.roundToInt() == 0) "Off" else "${it.roundToInt()} s" }, { v -> set { it.setCrossfadeSeconds(v.roundToInt()) } }, steps = 11,
+        detail = "The end of a song blends into the start of the next one. Not for videos.")
     SliderRow("Fade in and out", s.fadeSeconds.toFloat(), 0f..8f, { if (it.roundToInt() == 0) "Off" else "${it.roundToInt()} s" }, { v -> set { it.setFadeSeconds(v.roundToInt()) } }, steps = 7,
         detail = "Softens the start and end of each song. Songs don't overlap.")
     SwitchRow("Skip silence", "Cuts quiet gaps inside songs", s.skipSilence, { v -> set { it.setSkipSilence(v) } })
@@ -411,6 +421,33 @@ private fun LibrarySettings() {
     val local by actions.library.local.collectAsStateWithLifecycle()
     if (local.permitted) SettingRow("Scan for music", if (local.scanning) "Scanning…" else "${local.tracks.size} songs found on this phone", actions.library::scanLocal)
     else SettingRow("Find music on this phone", "Needs permission to see your audio files", actions.requestLocalMusic)
+
+    val busy by actions.library.backupBusy.collectAsStateWithLifecycle()
+    val pending by actions.library.pendingBackup.collectAsStateWithLifecycle()
+    val messages = rememberMessages()
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { it?.let(actions.library::saveBackup) }
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(actions.library::openBackup) }
+    fun pick(start: () -> Unit) = try {
+        start()
+    } catch (_: ActivityNotFoundException) {
+        messages.show("This phone has no app for choosing files.")
+    }
+    Text("Backup", style = Mix.type.titleMedium, color = Mix.colors.text, modifier = Modifier.padding(start = PagePadding, top = 20.dp, bottom = 4.dp))
+    SettingRow(
+        "Back up library", if (busy) "Working…" else "Saves likes, playlists, history, albums, artists, your lyrics and settings to one file. Your sign-in and AI key are never in it.",
+        { if (!busy) pick { save.launch("mix-dept-backup-${LocalDate.now()}.json") } }
+    )
+    SettingRow("Restore from a backup", "Adds the backup to your library. Nothing is removed.", { if (!busy) pick { open.launch(arrayOf("*/*")) } })
+    pending?.let { backup ->
+        var withSettings by remember(backup) { mutableStateOf(true) }
+        val cancel = { actions.library.pendingBackup.value = null }
+        MixDialog("Restore this backup?", "Restore", { actions.library.restoreBackup(backup, withSettings) }, cancel) {
+            val day = Instant.ofEpochMilli(backup.createdAtMs).atZone(ZoneId.systemDefault()).toLocalDate().format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM))
+            Text("Saved on $day: ${backupFacts(backup)}.", style = Mix.type.bodyMedium)
+            Text("It is added to what you have now. Nothing is removed.", style = Mix.type.bodyMedium)
+            SwitchRow("Use its settings too", null, withSettings, { withSettings = it })
+        }
+    }
 }
 
 @Composable

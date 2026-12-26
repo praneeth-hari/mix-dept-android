@@ -6,6 +6,7 @@ import app.aeri.mobile.ArtistRef
 import app.aeri.mobile.RustJsonParser
 import app.aeri.mobile.Track
 import app.aeri.mobile.domain.FinishedPlay
+import app.aeri.mobile.domain.SmartPlaylist
 import app.aeri.mobile.textOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -257,6 +258,21 @@ class LibraryRepository(context: Context) {
         }
         id
     }
+
+    fun smartPlaylist(kind: SmartPlaylist): Flow<List<Track>> {
+        fun daysAgo(days: Int) = System.currentTimeMillis() - days * SmartPlaylist.DAY_MS
+        return when (kind) {
+            SmartPlaylist.TOP_MONTH -> dao.observeTopSince(daysAgo(30), SmartPlaylist.LIMIT)
+            SmartPlaylist.NOT_LATELY -> dao.observeLikedNotPlayedSince(daysAgo(30), SmartPlaylist.LIMIT)
+            SmartPlaylist.ADDED_WEEK -> dao.observeAddedSince(daysAgo(7), SmartPlaylist.LIMIT)
+            SmartPlaylist.FORGOTTEN -> dao.observeOftenPlayedButNotSince(daysAgo(60), 5, SmartPlaylist.LIMIT)
+            SmartPlaylist.TOP_EVER -> dao.observeTopSince(0L, SmartPlaylist.LIMIT)
+        }.map { list -> list.map { it.toTrack() } }
+    }
+
+    // --- Backup ---
+    suspend fun readBackup(): LibraryBackup = withContext(Dispatchers.IO) { dao.readBackup(System.currentTimeMillis()) }
+    suspend fun addBackup(backup: LibraryBackup) = withContext(Dispatchers.IO) { dao.addBackup(backup) }
 
     // --- History & Analytics ---
     suspend fun recordPlay(play: FinishedPlay) = withContext(Dispatchers.IO) {

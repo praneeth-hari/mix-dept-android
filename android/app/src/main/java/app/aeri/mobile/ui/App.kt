@@ -119,6 +119,7 @@ import app.aeri.mobile.ui.screens.RecapStory
 import app.aeri.mobile.ui.screens.SearchScreen
 import app.aeri.mobile.ui.screens.SettingsGroupScreen
 import app.aeri.mobile.ui.screens.SettingsScreen
+import app.aeri.mobile.ui.screens.SmartPlaylistScreen
 import app.aeri.mobile.ui.theme.ArtworkBackdrop
 import app.aeri.mobile.ui.theme.LocalGlassScene
 import app.aeri.mobile.ui.theme.Mix
@@ -323,6 +324,7 @@ private fun Screens(nav: Navigator, hidden: Set<String>, settings: AppSettings) 
             else Box(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) { when (route) {
                 is Route.Browse -> Unit
                 is Route.Playlist -> PlaylistScreen(route.id)
+                is Route.Smart -> SmartPlaylistScreen(route.kind)
                 is Route.Insights -> InsightsScreen()
                 is Route.Settings -> SettingsScreen()
                 is Route.SettingsGroup -> SettingsGroupScreen(route.name, settings)

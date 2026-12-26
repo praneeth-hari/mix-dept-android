@@ -57,7 +57,7 @@ class AppStateTest {
     @Test
     fun navigationSurvivesBeingSaved() {
         val nav = NavState(Tab.LIBRARY)
-            .open(Route.Playlist(42)).open(Route.Browse("X", "p=1")).open(Route.Insights)
+            .open(Route.Playlist(42)).open(Route.Browse("X", "p=1")).open(Route.Insights).open(Route.Smart(app.aeri.mobile.domain.SmartPlaylist.TOP_MONTH))
             .select(Tab.HOME).open(Route.Settings).open(Route.SettingsGroup("SOUND"))
         val back = NavCodec.decode(NavCodec.encode(nav))
         assertEquals(nav.tab, back.tab)

@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.aeri.mobile.audio.dsp.ReverbPreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "aeri_settings")
@@ -84,6 +85,7 @@ data class AppSettings(
     val skipSilence: Boolean = false,
     val resumeLongTracks: Boolean = true,
     val fadeSeconds: Int = 0,
+    val crossfadeSeconds: Int = 0,
     val customEqGains: List<Float> = List(10) { 0f },
     val balance: Float = 0f,
     val monoAudio: Boolean = false,
@@ -147,6 +149,7 @@ class SettingsDataStore(private val context: Context) {
         val SKIP_SILENCE = booleanPreferencesKey("skip_silence")
         val RESUME_LONG = booleanPreferencesKey("resume_long_tracks")
         val FADE_SECONDS = intPreferencesKey("fade_seconds")
+        val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
         val CUSTOM_EQ = stringPreferencesKey("custom_eq")
         val BALANCE = floatPreferencesKey("balance")
         val MONO = booleanPreferencesKey("mono_audio")
@@ -159,6 +162,16 @@ class SettingsDataStore(private val context: Context) {
         val HISTORY_PAUSED = booleanPreferencesKey("history_paused")
         val HIDDEN_SONGS = stringSetPreferencesKey("hidden_songs")
         val DISLIKED_SONGS = stringSetPreferencesKey("disliked_songs")
+
+        /** Every setting with the type it must have. A wrong type would crash each later start. */
+        val types: Map<String, (Any) -> Boolean> = buildMap {
+            listOf(AUDIO_QUALITY, THEME_MODE, PLAYER_LAYOUT, AI_ENDPOINT, AI_MODEL, ACCENT_MODE, MOTION, CONTENT_COUNTRY, CUSTOM_EQ, REVERB, LYRICS_SIZE, LYRICS_LANGUAGE).forEach { put(it.name) { v -> v is String } }
+            listOf(WIFI_ONLY, NORMALIZE_VOLUME, EQ_ENABLED, DYNAMIC_COLORS, ALBUM_ART_TINT, COMPACT_MODE, HAPTIC_FEEDBACK, NOTIFICATIONS_ENABLED, ARTWORK_BACKDROP, ANIMATED_BACKDROP, GLASS_EFFECTS, AUTOPLAY, SKIP_SILENCE, RESUME_LONG, MONO, LIMITER, ROMANIZE, HISTORY_PAUSED).forEach { put(it.name) { v -> v is Boolean } }
+            listOf(PLAYBACK_SPEED, BALANCE, CROSSFEED).forEach { put(it.name) { v -> v is Float } }
+            listOf(EQ_PRESET, BASS_BOOST, CACHE_LIMIT_MB, CUSTOM_ACCENT, FADE_SECONDS, CROSSFADE_SECONDS).forEach { put(it.name) { v -> v is Int } }
+            listOf(LYRICS_OFFSET_MS).forEach { put(it.name) { v -> v is Long } }
+            listOf(HIDDEN_HOME_SECTIONS, HIDDEN_SONGS, DISLIKED_SONGS).forEach { put(it.name) { v -> v is Set<*> } }
+        }
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { p ->
@@ -194,6 +207,7 @@ class SettingsDataStore(private val context: Context) {
             skipSilence = p[Keys.SKIP_SILENCE] ?: false,
             resumeLongTracks = p[Keys.RESUME_LONG] ?: true,
             fadeSeconds = (p[Keys.FADE_SECONDS] ?: 0).coerceIn(0, 8),
+            crossfadeSeconds = (p[Keys.CROSSFADE_SECONDS] ?: 0).coerceIn(0, 12),
             customEqGains = decodeGains(p[Keys.CUSTOM_EQ]),
             balance = (p[Keys.BALANCE] ?: 0f).coerceIn(-1f, 1f),
             monoAudio = p[Keys.MONO] ?: false,
@@ -207,6 +221,27 @@ class SettingsDataStore(private val context: Context) {
             hiddenSongs = BlockedSong.decodeAll(p[Keys.HIDDEN_SONGS]),
             dislikedSongs = BlockedSong.decodeAll(p[Keys.DISLIKED_SONGS])
         )
+    }
+
+    /** All stored settings by name, for a backup. */
+    suspend fun export(): Map<String, Any> =
+        context.settingsDataStore.data.first().asMap().entries.filter { it.key.name in Keys.types }.associate { it.key.name to it.value }
+
+    /** Takes over settings from a backup. Unknown names and wrong types are left out. */
+    suspend fun import(saved: Map<String, Any>) {
+        val usable = saved.filter { (name, value) -> Keys.types[name]?.invoke(value) == true }
+        context.settingsDataStore.edit { prefs ->
+            for ((name, value) in usable) when (value) {
+                is Boolean -> prefs[booleanPreferencesKey(name)] = value
+                is Int -> prefs[intPreferencesKey(name)] = value
+                is Long -> prefs[longPreferencesKey(name)] = value
+                is Float -> if (value.isFinite()) prefs[floatPreferencesKey(name)] = value
+                is String -> prefs[stringPreferencesKey(name)] = value
+                // Hidden and disliked songs on this phone stay hidden too.
+                is Set<*> -> stringSetPreferencesKey(name).let { key -> prefs[key] = prefs[key].orEmpty() + value.filterIsInstance<String>() }
+            }
+        }
+        (usable[Keys.CACHE_LIMIT_MB.name] as? Int)?.let { app.aeri.mobile.audio.MediaCacheProvider.persistLimitMb(context, it) }
     }
 
     suspend fun update(transform: suspend (MutableSettings) -> Unit) {
@@ -245,7 +280,15 @@ class SettingsDataStore(private val context: Context) {
         fun setAutoplay(v: Boolean) { prefs[Keys.AUTOPLAY] = v }
         fun setSkipSilence(v: Boolean) { prefs[Keys.SKIP_SILENCE] = v }
         fun setResumeLongTracks(v: Boolean) { prefs[Keys.RESUME_LONG] = v }
-        fun setFadeSeconds(v: Int) { prefs[Keys.FADE_SECONDS] = v.coerceIn(0, 8) }
+        // Fading out and overlapping are two answers to the same question, so only one can be on.
+        fun setFadeSeconds(v: Int) {
+            prefs[Keys.FADE_SECONDS] = v.coerceIn(0, 8)
+            if (v > 0) prefs[Keys.CROSSFADE_SECONDS] = 0
+        }
+        fun setCrossfadeSeconds(v: Int) {
+            prefs[Keys.CROSSFADE_SECONDS] = v.coerceIn(0, 12)
+            if (v > 0) prefs[Keys.FADE_SECONDS] = 0
+        }
         fun setCustomEqGains(v: List<Float>) { prefs[Keys.CUSTOM_EQ] = v.joinToString(",") }
         fun setBalance(v: Float) { prefs[Keys.BALANCE] = v.coerceIn(-1f, 1f) }
         fun setMonoAudio(v: Boolean) { prefs[Keys.MONO] = v }

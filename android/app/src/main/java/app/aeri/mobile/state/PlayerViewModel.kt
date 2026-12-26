@@ -7,6 +7,7 @@ import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
+import androidx.media3.common.DeviceInfo
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -20,6 +21,9 @@ import app.aeri.mobile.PlaybackService
 import app.aeri.mobile.RustCore
 import app.aeri.mobile.Shelf
 import app.aeri.mobile.Track
+import app.aeri.mobile.cast.CastDevice
+import app.aeri.mobile.cast.CastStatus
+import app.aeri.mobile.cast.Casting
 import app.aeri.mobile.data.SHARED_TRACK_TITLE
 import app.aeri.mobile.data.SecureCookieStore
 import app.aeri.mobile.data.TrackPreferenceEntity
@@ -40,6 +44,7 @@ import app.aeri.mobile.playback.toMediaItem
 import app.aeri.mobile.playback.toTrack
 import app.aeri.mobile.playback.videoId
 import app.aeri.mobile.playback.withTrack
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -81,7 +86,9 @@ data class PlayerState(
     val isVideo: Boolean = false,
     /** Width divided by height, once the picture is known. */
     val videoShape: Float? = null,
-    val sound: SoundInfo? = null
+    val sound: SoundInfo? = null,
+    /** Volume of the TV from 0 to 1, or null while this phone plays. */
+    val tvVolume: Float? = null
 )
 
 /** What the player is really decoding, for the quality label. */
@@ -205,7 +212,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             addedByAutoplay = mc.currentMediaItem?.isAutoplay == true,
             isVideo = mc.currentMediaItem?.videoId != null,
             videoShape = mc.videoSize.takeIf { it.width > 0 && it.height > 0 }?.let { it.width * it.pixelWidthHeightRatio / it.height },
-            sound = soundInfo(mc)
+            sound = soundInfo(mc),
+            tvVolume = mc.deviceInfo.takeIf { it.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE }?.let { mc.deviceVolume.toFloat() / it.maxVolume.coerceAtLeast(1) }
         )
     }
 
@@ -406,6 +414,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
         it.clearVideoTextureView(view)
     }
+
+    // --- Playing on a TV ---
+    val castStatus: StateFlow<CastStatus> = Casting.status
+
+    /** Plays on [device], or on this phone again when it is null. */
+    fun castTo(device: CastDevice?) { Casting.target.value = device }
+
+    fun setTvVolume(level: Float) = withPlayer { it.setDeviceVolume((level * it.deviceInfo.maxVolume).roundToInt(), 0) }
 
     // --- Queue ---
     /** Takes a song the listener disliked or hid out of the queue. */

@@ -1,15 +1,19 @@
 package app.aeri.mobile.state
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.aeri.mobile.RustCore
 import app.aeri.mobile.Track
 import app.aeri.mobile.audio.MediaCacheProvider
 import app.aeri.mobile.data.AppSettings
+import app.aeri.mobile.data.BackupCodec
+import app.aeri.mobile.data.BackupException
 import app.aeri.mobile.data.BlockedSong
 import app.aeri.mobile.data.FollowedArtist
 import app.aeri.mobile.data.HistoryEntry
+import app.aeri.mobile.data.LibraryBackup
 import app.aeri.mobile.data.ListeningHistoryEntity
 import app.aeri.mobile.data.LocalMusicRepository
 import app.aeri.mobile.data.PlaylistCodec
@@ -26,8 +30,10 @@ import app.aeri.mobile.domain.Recap
 import app.aeri.mobile.domain.RecapBuilder
 import app.aeri.mobile.domain.RecapPeriod
 import app.aeri.mobile.domain.RecommendationEngine
+import app.aeri.mobile.domain.SmartPlaylist
 import app.aeri.mobile.domain.StatsCalculator
 import app.aeri.mobile.mixDept
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -55,6 +61,10 @@ data class AiState(
 data class LocalMusic(val permitted: Boolean = false, val scanning: Boolean = false, val tracks: List<Track> = emptyList())
 
 data class Insights(val stats: ListeningStats, val periods: List<RecapPeriod>)
+
+/** "120 liked, 8 playlists, 950 plays" */
+fun backupFacts(b: LibraryBackup): String =
+    "${b.favorites.size} liked, ${b.playlists.size} ${if (b.playlists.size == 1) "playlist" else "playlists"}, ${b.history.size} ${if (b.history.size == 1) "play" else "plays"}"
 
 /** The listener's own things: library, history, settings, account and AI helper. */
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
@@ -213,6 +223,51 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun exportPlaylist(name: String, tracks: List<Track>): String = PlaylistCodec.exportM3u8(name, tracks)
+
+    fun smartPlaylist(kind: SmartPlaylist): Flow<List<Track>> = repo.smartPlaylist(kind)
+
+    // --- Backup ---
+    val backupBusy = MutableStateFlow(false)
+
+    /** A backup the listener picked and has not confirmed yet. */
+    val pendingBackup = MutableStateFlow<LibraryBackup?>(null)
+
+    // On the app's scope: closing the app must not leave half a file behind.
+    private fun backupWork(failure: String, work: suspend () -> Unit) {
+        if (!backupBusy.compareAndSet(false, true)) return
+        app.appScope.launch(Dispatchers.IO) {
+            try {
+                work()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                messages.show(if (e is BackupException) e.message.orEmpty() else failure)
+            } finally {
+                backupBusy.value = false
+            }
+        }
+    }
+
+    fun saveBackup(target: Uri) = backupWork("The backup couldn't be saved. Try another folder.") {
+        val backup = repo.readBackup().copy(lyrics = app.savedLyrics.export(), settings = store.export())
+        // "wt" also shortens a longer file that was there before.
+        val out = app.contentResolver.openOutputStream(target, "wt") ?: throw IOException("No access")
+        out.bufferedWriter().use { it.write(BackupCodec.encode(backup)) }
+        messages.show("Backup saved: ${backupFacts(backup)}")
+    }
+
+    fun openBackup(source: Uri) = backupWork("That file couldn't be read.") {
+        val raw = app.contentResolver.openInputStream(source)?.bufferedReader()?.use { it.readText() } ?: throw IOException("No access")
+        pendingBackup.value = BackupCodec.decode(raw)
+    }
+
+    fun restoreBackup(backup: LibraryBackup, withSettings: Boolean) = backupWork("The backup couldn't be restored. Your library is unchanged.") {
+        pendingBackup.value = null
+        repo.addBackup(backup)
+        app.savedLyrics.import(backup.lyrics)
+        if (withSettings) store.import(backup.settings)
+        messages.show("Library restored")
+    }
 
     // --- Albums and artists ---
     fun toggleAlbum(id: String, title: String, artist: String, thumb: String) =

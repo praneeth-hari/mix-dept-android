@@ -34,6 +34,10 @@ object PlaybackRules {
         return minOf(fadeIn, fadeOut, 1f).coerceIn(0f, 1f)
     }
 
+    /** How long two songs overlap: never more than a third of either one. */
+    fun crossfadeMs(seconds: Int, durationMs: Long, nextSec: Int?): Long =
+        minOf(seconds * 1000L, durationMs / 3, nextSec?.takeIf { it > 0 }?.let { it * 1000L / 3 } ?: Long.MAX_VALUE)
+
     fun sleepVolume(remainingMs: Long): Float = (remainingMs.toFloat() / SLEEP_FADE_MS).coerceIn(0f, 1f)
 
     /** Where to continue a long track, or null to start from the beginning. */

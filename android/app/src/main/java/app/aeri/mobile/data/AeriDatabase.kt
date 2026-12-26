@@ -380,10 +380,12 @@ interface LibraryDao {
 
     @Transaction
     suspend fun replacePlaylistOrder(playlistId: Long, orderedTrackIds: List<String>) {
+        // Moving a song is not adding it, so it keeps the date it was added.
+        val added = getPlaylistRefs(playlistId).associate { it.trackId to it.addedAtMs }
         clearPlaylistTracks(playlistId)
         val now = System.currentTimeMillis()
         orderedTrackIds.forEachIndexed { idx, trackId ->
-            insertPlaylistTrack(PlaylistTrackCrossRef(playlistId, trackId, idx, now))
+            insertPlaylistTrack(PlaylistTrackCrossRef(playlistId, trackId, idx, added[trackId] ?: now))
         }
         touchPlaylist(playlistId, now)
     }
@@ -441,6 +443,120 @@ interface LibraryDao {
         """
     )
     fun observeFrequentlyPlayed(limit: Int = 50): Flow<List<TrackPlayCount>>
+
+    // --- Playlists that fill themselves ---
+    @Query(
+        """
+        SELECT t.* FROM tracks t INNER JOIN listening_history h ON h.track_id = t.id
+        WHERE h.counted = 1 AND h.played_at_ms >= :sinceMs
+        GROUP BY t.id ORDER BY COUNT(h.id) DESC, SUM(h.duration_played_ms) DESC LIMIT :limit
+        """
+    )
+    fun observeTopSince(sinceMs: Long, limit: Int): Flow<List<TrackEntity>>
+
+    /** The ones waiting longest come first. */
+    @Query(
+        """
+        SELECT t.* FROM tracks t INNER JOIN favorites f ON f.track_id = t.id
+        WHERE f.added_at_ms < :sinceMs
+        AND NOT EXISTS (SELECT 1 FROM listening_history h WHERE h.track_id = t.id AND h.counted = 1 AND h.played_at_ms >= :sinceMs)
+        ORDER BY COALESCE((SELECT MAX(h.played_at_ms) FROM listening_history h WHERE h.track_id = t.id AND h.counted = 1), 0), f.added_at_ms
+        LIMIT :limit
+        """
+    )
+    fun observeLikedNotPlayedSince(sinceMs: Long, limit: Int): Flow<List<TrackEntity>>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t INNER JOIN (
+            SELECT track_id, added_at_ms FROM favorites UNION ALL SELECT track_id, added_at_ms FROM playlist_tracks
+        ) a ON a.track_id = t.id
+        WHERE a.added_at_ms >= :sinceMs
+        GROUP BY t.id ORDER BY MAX(a.added_at_ms) DESC LIMIT :limit
+        """
+    )
+    fun observeAddedSince(sinceMs: Long, limit: Int): Flow<List<TrackEntity>>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t INNER JOIN listening_history h ON h.track_id = t.id
+        WHERE h.counted = 1
+        GROUP BY t.id HAVING COUNT(h.id) >= :minPlays AND MAX(h.played_at_ms) < :sinceMs
+        ORDER BY COUNT(h.id) DESC LIMIT :limit
+        """
+    )
+    fun observeOftenPlayedButNotSince(sinceMs: Long, minPlays: Int, limit: Int): Flow<List<TrackEntity>>
+
+    // --- Backup ---
+    @Query("SELECT * FROM favorites")
+    suspend fun getAllFavorites(): List<FavoriteEntity>
+
+    @Query("SELECT * FROM playlists")
+    suspend fun getAllPlaylists(): List<PlaylistEntity>
+
+    @Query("SELECT * FROM track_preferences")
+    suspend fun getAllTrackPreferences(): List<TrackPreferenceEntity>
+
+    @Query("SELECT * FROM saved_albums")
+    suspend fun getAllAlbums(): List<SavedAlbumEntity>
+
+    @Query("SELECT * FROM followed_artists")
+    suspend fun getAllArtists(): List<FollowedArtistEntity>
+
+    @Insert
+    suspend fun insertHistoryRows(rows: List<ListeningHistoryEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertTrackPreferences(rows: List<TrackPreferenceEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAlbums(rows: List<SavedAlbumEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertArtists(rows: List<FollowedArtistEntity>)
+
+    /** Read in one transaction, so a song played meanwhile cannot leave a gap. */
+    @Transaction
+    suspend fun readBackup(createdAtMs: Long): LibraryBackup {
+        val favorites = getAllFavorites()
+        val playlists = getAllPlaylists().map { PlaylistBackup(it, getPlaylistRefs(it.id)) }
+        val history = getAllHistoryOnce()
+        val preferences = getAllTrackPreferences()
+        val used = HashSet<String>()
+        favorites.mapTo(used) { it.trackId }
+        playlists.forEach { p -> p.refs.mapTo(used) { it.trackId } }
+        history.mapTo(used) { it.trackId }
+        preferences.mapTo(used) { it.trackId }
+        return LibraryBackup(
+            createdAtMs, getAllTracksOnce().filter { it.id in used }, favorites, playlists, history, preferences, getAllAlbums(), getAllArtists()
+        )
+    }
+
+    /** Adds a backup to what is already here. Nothing is removed, and restoring twice adds nothing twice. */
+    @Transaction
+    suspend fun addBackup(backup: LibraryBackup) {
+        for (part in backup.tracks.chunked(500)) {
+            val here = getTracks(part.map { it.id }).associateBy { it.id }
+            // What this phone knows about a song is newer than the backup.
+            writeTracks(part.map { old -> here[old.id]?.filledFrom(old) ?: old })
+        }
+        insertFavorites(backup.favorites)
+        insertTrackPreferences(backup.preferences)
+        insertAlbums(backup.albums)
+        insertArtists(backup.artists)
+
+        val seen = getAllHistoryOnce().mapTo(HashSet()) { it.trackId to it.playedAtMs }
+        insertHistoryRows(backup.history.filter { seen.add(it.trackId to it.playedAtMs) })
+
+        val playlists = getAllPlaylists()
+        for (saved in backup.playlists) {
+            val same = playlists.firstOrNull { it.name == saved.playlist.name && it.createdAtMs == saved.playlist.createdAtMs }
+            val id = same?.id ?: insertPlaylist(saved.playlist.copy(id = 0))
+            val first = getMaxPlaylistPosition(id) + 1
+            val present = getPlaylistRefs(id).mapTo(HashSet()) { it.trackId }
+            insertPlaylistRefs(saved.refs.filter { it.trackId !in present }.mapIndexed { i, ref -> ref.copy(playlistId = id, position = first + i) })
+        }
+    }
 
     @Query("SELECT * FROM listening_history ORDER BY played_at_ms DESC")
     suspend fun getAllHistoryOnce(): List<ListeningHistoryEntity>

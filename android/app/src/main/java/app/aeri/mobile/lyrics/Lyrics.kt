@@ -87,6 +87,17 @@ class SavedLyricsProvider(context: Context) : LyricsProvider {
     }
 
     suspend fun delete(track: Track) = withContext(Dispatchers.IO) { file(track).delete() }
+
+    /** File name to text, for a backup. */
+    suspend fun export(): Map<String, String> = withContext(Dispatchers.IO) {
+        dir.listFiles { f -> f.name.endsWith(".lrc") }.orEmpty().associate { it.name to it.readText() }
+    }
+
+    /** Lyrics already saved on this phone win. */
+    suspend fun import(saved: Map<String, String>) = withContext(Dispatchers.IO) {
+        if (saved.isNotEmpty()) dir.mkdirs()
+        for ((name, text) in saved) File(dir, name).let { if (!it.exists()) it.writeText(text) }
+    }
 }
 
 /** Asks each provider in order and keeps recent answers in memory. */
