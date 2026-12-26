@@ -15,6 +15,7 @@ import app.aeri.mobile.state.NavState
 import app.aeri.mobile.state.Route
 import app.aeri.mobile.state.SearchState
 import app.aeri.mobile.state.Tab
+import app.aeri.mobile.ui.hasYouTubeSession
 import app.aeri.mobile.ui.player.activeLine
 import app.aeri.mobile.ui.screens.TrackSort
 import app.aeri.mobile.ui.screens.arranged
@@ -160,6 +161,17 @@ class AppStateTest {
         assertEquals(artists, ArtistsJson.decode(ArtistsJson.encode(artists)))
         assertNull("nothing to link", ArtistsJson.encode(listOf(ArtistRef("C"))))
         assertTrue(ArtistsJson.decode("broken").isEmpty())
+    }
+
+    // --- Sign-in ---
+    @Test
+    fun signInIsOnlyCompleteWithASessionCookie() {
+        assertTrue(hasYouTubeSession("PREF=a; SAPISID=abc/1; X=y"))
+        assertTrue(hasYouTubeSession("__Secure-3PAPISID=abc"))
+        assertFalse(hasYouTubeSession(null))
+        assertFalse(hasYouTubeSession("PREF=a; VISITOR=b"))
+        assertFalse("emptied by signing out", hasYouTubeSession("SAPISID="))
+        assertFalse("only mentioned in another value", hasYouTubeSession("PREF=SAPISID"))
     }
 
     // --- Settings and colour ---

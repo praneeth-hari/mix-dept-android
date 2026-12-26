@@ -141,7 +141,7 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
         var adding by remember { mutableStateOf<List<Track>?>(null) }
         var recap by remember { mutableStateOf<Recap?>(null) }
         var asking by remember { mutableStateOf(false) }
-        var signingIn by remember { mutableStateOf(false) }
+        var signingIn by rememberSaveable { mutableStateOf(false) }
         val localPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             library.scanLocal()
             if (!granted) (context.applicationContext as MixDeptApp).messages.show("Allow audio access in Android settings to see music on this phone.")
@@ -211,8 +211,8 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
 
                 val covered = open.value >= 1f
                 Box(
-                    // While the player covers the app, screen readers must not wander behind it.
-                    if (covered || recap != null) Modifier.fillMaxSize().graphicsLayer { alpha = 0f }.clearAndSetSemantics {} else Modifier.fillMaxSize()
+                    // While something covers the app, screen readers must not wander behind it.
+                    if (covered || recap != null || signingIn) Modifier.fillMaxSize().graphicsLayer { alpha = 0f }.clearAndSetSemantics {} else Modifier.fillMaxSize()
                 ) {
                     CompositionLocalProvider(LocalBottomSpace provides bottomSpace) { Screens(nav, settings.hiddenHomeSections, settings) }
                     Column(
@@ -251,7 +251,7 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
             menu?.let { (track, extra) -> TrackMenuSheet(track, extra) { menu = null } }
             adding?.let { AddToPlaylistSheet(it) { adding = null } }
             if (asking) AiSheet { asking = false }
-            if (signingIn) SignInDialog({ signingIn = false }) { cookie ->
+            if (signingIn) SignInScreen({ signingIn = false }) { cookie ->
                 signingIn = false
                 library.signIn(cookie)
                 catalog.loadHome("")
