@@ -13,7 +13,7 @@ import org.junit.runner.RunWith
 /** Must run on Android: the JSON library used by the unit tests reads null correctly, so it hides this bug. */
 @RunWith(AndroidJUnit4::class)
 class MissingTextTest {
-    private fun album(json: String) = RustCore.parseTrack(JSONObject("""{"id":"a","title":"T"$json}""")).album
+    private fun album(json: String) = RustJsonParser.parseTrack(JSONObject("""{"id":"a","title":"T"$json}""")).album
 
     @Test
     fun missingAlbumIsNotTheWordNull() {
@@ -25,8 +25,8 @@ class MissingTextTest {
 
     @Test
     fun pageWithoutRadioOffersNone() {
-        assertNull(RustCore.parseBrowse(JSONObject("""{"radio_playlist_id":null}""")).radioPlaylistId)
-        assertEquals("RD1", RustCore.parseBrowse(JSONObject("""{"radio_playlist_id":"RD1"}""")).radioPlaylistId)
+        assertNull(RustJsonParser.parseBrowse(JSONObject("""{"radio_playlist_id":null}""")).radioPlaylistId)
+        assertEquals("RD1", RustJsonParser.parseBrowse(JSONObject("""{"radio_playlist_id":"RD1"}""")).radioPlaylistId)
     }
 
     @Test

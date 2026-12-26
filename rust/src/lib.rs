@@ -121,9 +121,11 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeBrowse(
     mut env: JNIEnv,
     _class: JClass,
     browse_id: JString,
+    params: JString,
 ) -> jstring {
     let id = get_str(&mut env, browse_id);
-    let res = RUNTIME.block_on(async { ytm::browse(&API, &HTTP, &id).await });
+    let p = get_str(&mut env, params);
+    let res = RUNTIME.block_on(async { ytm::browse(&API, &HTTP, &id, Some(p.as_str())).await });
     make_jstring(&mut env, to_json_response(res))
 }
 
@@ -217,5 +219,37 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeLyrics(
         let opt_alb = if alb.is_empty() { None } else { Some(alb.as_str()) };
         lyrics::fetch_lyrics(&HTTP, &t, &a, opt_alb, dur).await
     });
+    make_jstring(&mut env, to_json_response(res))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeSetRegion(
+    mut env: JNIEnv,
+    _class: JClass,
+    region: JString,
+) {
+    let r = get_str(&mut env, region);
+    API.set_region(&r);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeCharts(
+    mut env: JNIEnv,
+    _class: JClass,
+    country: JString,
+) -> jstring {
+    let c = get_str(&mut env, country);
+    let res = RUNTIME.block_on(async { ytm::charts(&API, &HTTP, &c).await });
+    make_jstring(&mut env, to_json_response(res))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeRelated(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+) -> jstring {
+    let vid = get_str(&mut env, video_id);
+    let res = RUNTIME.block_on(async { ytm::related(&API, &HTTP, &vid).await });
     make_jstring(&mut env, to_json_response(res))
 }

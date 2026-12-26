@@ -45,7 +45,7 @@ class LibraryDataIntegrityTest {
 
     private fun open() {
         db = Room.databaseBuilder(context, AeriDatabase::class.java, dbName)
-            .addMigrations(AeriDatabase.MIGRATION_1_2)
+            .addMigrations(AeriDatabase.MIGRATION_1_2, AeriDatabase.MIGRATION_2_3)
             .build()
     }
 
@@ -57,6 +57,9 @@ class LibraryDataIntegrityTest {
     private suspend fun plays() = dao.getAllHistoryOnce().map { Triple(it.id, it.trackId, it.durationPlayedMs) }.toSet()
     private suspend fun newPlaylist(vararg ids: String): Long =
         dao.insertPlaylist(PlaylistEntity(name = "Mix")).also { dao.addTracksToPlaylist(it, tracks(*ids)) }
+
+    private suspend fun play(track: TrackEntity, listenedMs: Long) =
+        dao.recordPlay(track, startedAtMs = 1L, listenedMs = listenedMs, counted = true, skipped = false)
 
     /** Every row of a table, to show that nothing at all changed. */
     private fun rows(table: String): List<String> = db.query("SELECT * FROM $table ORDER BY 1, 2", null).use { c ->
@@ -81,7 +84,7 @@ class LibraryDataIntegrityTest {
 
     @Test
     fun listeningHistorySurvivesQueueSaves() = runBlocking {
-        dao.recordPlay(track("a"), 9_000L)
+        play(track("a"), 9_000L)
         val before = rows("listening_history")
         dao.saveQueueSnapshot(tracks("a"), 0, 0L)
         assertEquals(1, before.size)
@@ -92,7 +95,7 @@ class LibraryDataIntegrityTest {
     fun updatingMetadataKeepsTheRowAndEverythingLinkedToIt() = runBlocking {
         val id = newPlaylist("a")
         dao.toggleFavorite(track("a"))
-        dao.recordPlay(track("a"), 9_000L)
+        play(track("a"), 9_000L)
         val linked = listOf("favorites", "playlist_tracks", "listening_history")
         val before = linked.map(::rows)
         fun rowId() = db.query("SELECT rowid FROM tracks WHERE id = 'a'", null).use { it.moveToFirst(); it.getLong(0) }
@@ -111,7 +114,7 @@ class LibraryDataIntegrityTest {
     fun savingTheSameQueueAgainChangesNothing() = runBlocking {
         val id = newPlaylist("b", "a")
         dao.toggleFavorite(track("a"))
-        dao.recordPlay(track("b"), 9_000L)
+        play(track("b"), 9_000L)
         val queue = tracks("a", "b", "new", "a")
         dao.saveQueueSnapshot(queue, 1, 5_000L)
         val tables = listOf("tracks", "favorites", "playlists", "playlist_tracks", "listening_history", "playback_queue")
@@ -163,7 +166,7 @@ class LibraryDataIntegrityTest {
     fun everyPlayIsKept() = runBlocking {
         val id = newPlaylist("a")
         dao.toggleFavorite(track("a"))
-        listOf(6_000L, 7_000L, 8_000L).forEach { dao.recordPlay(track("a"), it) }
+        listOf(6_000L, 7_000L, 8_000L).forEach { play(track("a"), it) }
         assertEquals(listOf(6_000L, 7_000L, 8_000L), plays().map { it.third }.sorted())
         assertEquals(3, dao.observeFrequentlyPlayed().first().single().playCount)
         assertEquals(setOf("a"), favorites())
@@ -173,7 +176,7 @@ class LibraryDataIntegrityTest {
     @Test
     fun unfavoritingRemovesOnlyTheFavorite() = runBlocking {
         val id = newPlaylist("a")
-        dao.recordPlay(track("a"), 9_000L)
+        play(track("a"), 9_000L)
         assertTrue(dao.toggleFavorite(track("a")))
         assertFalse(dao.toggleFavorite(track("a")))
         assertTrue(favorites().isEmpty())
@@ -190,7 +193,7 @@ class LibraryDataIntegrityTest {
         dao.addTrackToPlaylist(id, saved)
 
         dao.saveQueueSnapshot(listOf(shared) + tracks("b"), 0, 0L)
-        dao.recordPlay(shared, 9_000L)
+        play(shared, 9_000L)
         dao.addTrackToPlaylist(id, shared)
         dao.addTracksToPlaylist(id, listOf(shared))
         dao.toggleFavorite(shared)
@@ -206,7 +209,7 @@ class LibraryDataIntegrityTest {
         val shared = TrackEntity("a", "Shared Track", "", updatedAtMs = 1L)
         dao.saveQueueSnapshot(listOf(shared), 0, 0L)
         assertEquals(listOf(shared), dao.getSavedQueue().map { it.track })
-        dao.recordPlay(track("a"), 9_000L)
+        play(track("a"), 9_000L)
         assertEquals(listOf(track("a")), dao.getAllTracksOnce())
     }
 
@@ -218,7 +221,7 @@ class LibraryDataIntegrityTest {
         val merged = saved.copy(title = "New title", updatedAtMs = 2L)
         val writes = listOf<suspend () -> Unit>(
             { dao.saveQueueSnapshot(listOf(bare), 0, 0L) },
-            { dao.recordPlay(bare, 9_000L) },
+            { play(bare, 9_000L) },
             { dao.toggleFavorite(bare) },
             { dao.addTracksToPlaylist(newPlaylist(), listOf(bare)) }
         )
@@ -263,8 +266,8 @@ class LibraryDataIntegrityTest {
         val kept = newPlaylist("a", "b")
         val gone = newPlaylist("a")
         dao.toggleFavorite(track("a"))
-        dao.recordPlay(track("a"), 9_000L)
-        dao.recordPlay(track("b"), 9_000L)
+        play(track("a"), 9_000L)
+        play(track("b"), 9_000L)
 
         dao.deletePlaylist(gone)
         assertTrue(playlist(gone).isEmpty())

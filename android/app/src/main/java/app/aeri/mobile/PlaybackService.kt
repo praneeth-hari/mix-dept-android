@@ -7,48 +7,84 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.OptIn
-import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import app.aeri.mobile.audio.AudioEffectsManager
 import app.aeri.mobile.audio.MediaCacheProvider
+import app.aeri.mobile.audio.SoundMapper
+import app.aeri.mobile.audio.SoundProcessor
+import app.aeri.mobile.cast.CastConnection
+import app.aeri.mobile.cast.CastDevice
+import app.aeri.mobile.cast.CastEvent
+import app.aeri.mobile.cast.CastPlayer
+import app.aeri.mobile.cast.CastSource
+import app.aeri.mobile.cast.CastStatus
+import app.aeri.mobile.cast.Casting
+import app.aeri.mobile.cast.MediaRelay
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.LibraryRepository
-import app.aeri.mobile.data.SettingsDataStore
+import app.aeri.mobile.data.TrackPreferenceEntity
+import app.aeri.mobile.data.isUnnamed
+import app.aeri.mobile.data.namedFrom
+import app.aeri.mobile.domain.FinishedPlay
+import app.aeri.mobile.domain.PlayTracker
+import app.aeri.mobile.playback.Crossfader
+import app.aeri.mobile.playback.Deck
+import app.aeri.mobile.playback.MusicAudio
+import app.aeri.mobile.playback.MusicVideoSourceFactory
+import app.aeri.mobile.playback.PlaybackControls
+import app.aeri.mobile.playback.PlaybackRules
+import app.aeri.mobile.playback.localUri
+import app.aeri.mobile.playback.playableUri
+import app.aeri.mobile.playback.streamId
+import app.aeri.mobile.playback.toMediaItem
+import app.aeri.mobile.playback.toTrack
+import app.aeri.mobile.playback.videoId
+import app.aeri.mobile.playback.withTrack
 import app.aeri.mobile.system.AeriWidgetProvider
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.IOException
+import app.aeri.mobile.playback.StreamDns
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
@@ -58,9 +94,22 @@ class PlaybackService : MediaLibraryService() {
     private var preloadJob: Job? = null
     private var retryAttempt = 0
     private val refusals = RefusalCounter()
-    private val audioEffects = AudioEffectsManager()
-    private lateinit var settingsStore: SettingsDataStore
-    private lateinit var libraryRepository: LibraryRepository
+    /** The player that holds the queue. A crossfade replaces it. */
+    private lateinit var deck: Deck
+    /** Set while the music plays on a TV. The deck is empty then. */
+    private var cast: CastPlayer? = null
+    private val current: Player get() = cast ?: deck.player
+    private val crossfader = Crossfader(::createDeck, ::moveTo)
+    private lateinit var soundSource: DataSource.Factory
+    private lateinit var pictureSource: DataSource.Factory
+    private val libraryRepository: LibraryRepository get() = application.mixDept.library
+    private val playTracker = PlayTracker(SystemClock::elapsedRealtime, System::currentTimeMillis)
+    private var trackPreference: TrackPreferenceEntity? = null
+    private var preferenceJob: Job? = null
+    private var tickJob: Job? = null
+    private var saveQueueJob: Job? = null
+    private var extendJob: Job? = null
+    private var audibleTrackId: String? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var currentSettings = AppSettings()
@@ -69,6 +118,7 @@ class PlaybackService : MediaLibraryService() {
     companion object {
         const val SCHEME = "aeri"
         const val HOST = "track"
+        private const val VIDEO_HOST = "video"
         const val ACTION_TOGGLE = "app.aeri.mobile.ACTION_TOGGLE"
         const val ACTION_NEXT = "app.aeri.mobile.ACTION_NEXT"
         const val ACTION_PREV = "app.aeri.mobile.ACTION_PREV"
@@ -78,23 +128,25 @@ class PlaybackService : MediaLibraryService() {
         private const val NODE_RECENT = "aeri_recent"
 
         fun trackUri(videoId: String): Uri = Uri.parse("$SCHEME://$HOST/$videoId")
+        fun videoUri(videoId: String): Uri = Uri.parse("$SCHEME://$VIDEO_HOST/$videoId")
     }
 
     override fun onCreate() {
         super.onCreate()
-        settingsStore = SettingsDataStore(this)
-        libraryRepository = LibraryRepository(this)
         registerNetworkObserver()
 
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+        val streamDns = StreamDns()
+        val streamHttp = OkHttpClient.Builder()
+            .dns(streamDns)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val httpDataSourceFactory = OkHttpDataSource.Factory(streamHttp)
             .setUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(15_000)
 
         val resolvingFactory = ResolvingDataSource.Factory(httpDataSourceFactory) { dataSpec: DataSpec ->
             val uri = dataSpec.uri
-            if (uri.scheme == SCHEME && uri.host == HOST) {
+            if (uri.scheme == SCHEME && (uri.host == HOST || uri.host == VIDEO_HOST)) {
                 if (!NetworkPolicy.isRemoteStreamingAllowed(currentSettings.wifiOnlyStreaming, currentNetwork)) {
                     throw WifiOnlyBlockedException(
                         if (currentSettings.wifiOnlyStreaming && !currentNetwork.isWifi) {
@@ -112,7 +164,8 @@ class PlaybackService : MediaLibraryService() {
                     else -> "auto"
                 }
                 val stream = try {
-                    RustCore.streamUrlBlocking(videoId, quality)
+                    if (uri.host == VIDEO_HOST) RustCore.videoStreamBlocking(videoId)
+                    else RustCore.streamUrlBlocking(videoId, quality)
                 } catch (e: Exception) {
                     throw IOException("Failed to resolve stream for $videoId: ${e.message}", e)
                 }
@@ -120,8 +173,10 @@ class PlaybackService : MediaLibraryService() {
                 if (stream.userAgent.isNotEmpty()) {
                     headers["User-Agent"] = stream.userAgent
                 }
+                val streamUri = Uri.parse(stream.url)
+                streamDns.expect(streamUri.host, streamUri.getQueryParameter("ip"))
                 dataSpec.buildUpon()
-                    .setUri(Uri.parse(stream.url))
+                    .setUri(streamUri)
                     .setHttpRequestHeaders(headers)
                     .build()
             } else {
@@ -133,168 +188,39 @@ class PlaybackService : MediaLibraryService() {
         val cacheFactory = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(resolvingFactory)
+            // Each quality is a different file, so bytes of one must never continue another.
+            .setCacheKeyFactory { spec ->
+                val quality = currentSettings.audioQuality
+                spec.uri.toString() + if (quality == app.aeri.mobile.data.AudioQuality.LOW_DATA || quality == app.aeri.mobile.data.AudioQuality.STANDARD) "#${quality.name}" else ""
+            }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-        val hybridDataSourceFactory = DefaultDataSource.Factory(this, cacheFactory)
+        soundSource = DefaultDataSource.Factory(this, cacheFactory)
+        pictureSource = resolvingFactory
 
-        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
-            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-                if (PlaybackPolicy.mayRepeatRequest(findHttpError(info.exception)?.responseCode)) super.getRetryDelayMsFor(info)
-                else C.TIME_UNSET
-        }
-
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(
-                DefaultMediaSourceFactory(hybridDataSourceFactory).setLoadErrorHandlingPolicy(loadErrorPolicy)
-            )
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                    .setUsage(C.USAGE_MEDIA)
-                    .build(),
-                true
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build()
+        deck = createDeck()
+        deck.player.setAudioAttributes(MusicAudio, true)
 
         serviceScope.launch {
-            settingsStore.settings.collect { s ->
+            application.mixDept.settings.settings.collect { s ->
                 currentSettings = s
                 RustCore.preferredQuality = when (s.audioQuality) {
                     app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
                     app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
                     else -> "auto"
                 }
-                if (player.playbackParameters.speed != s.playbackSpeed) {
-                    player.setPlaybackSpeed(s.playbackSpeed)
-                }
-                audioEffects.attach(player.audioSessionId)
-                audioEffects.applyEqualizer(s.equalizerEnabled, s.equalizerPreset)
-                audioEffects.applyBassBoost(s.equalizerEnabled, s.bassBoostStrength)
-                val curId = player.currentMediaItem?.mediaId
-                val loudness = curId?.let { RustCore.getCachedStream(it)?.loudnessDb }
-                audioEffects.applyLoudnessNormalization(s.normalizeVolume, loudness)
+                deck.player.skipSilenceEnabled = s.skipSilence
+                if (s.fadeSeconds == 0 && !crossfader.isOverlapping && PlaybackControls.sleepDeadline.value == null) current.volume = 1f
+                applySound(current)
             }
         }
-
-        player.addListener(object : Player.Listener {
-            override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                audioEffects.attach(audioSessionId)
-                audioEffects.applyEqualizer(currentSettings.equalizerEnabled, currentSettings.equalizerPreset)
-                audioEffects.applyBassBoost(currentSettings.equalizerEnabled, currentSettings.bassBoostStrength)
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                val md = player.currentMediaItem?.mediaMetadata
-                AeriWidgetProvider.pushState(
-                    this@PlaybackService,
-                    md?.title?.toString(),
-                    md?.artist?.toString(),
-                    isPlaying
-                )
-            }
-
-            // A shared song gets its real name while it is already loaded.
-            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-                val md = player.currentMediaItem?.mediaMetadata
-                AeriWidgetProvider.pushState(
-                    this@PlaybackService,
-                    md?.title?.toString(),
-                    md?.artist?.toString(),
-                    player.isPlaying
-                )
-            }
-
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                retryJob?.cancel()
-                retryAttempt = 0
-
-                val md = mediaItem?.mediaMetadata
-                AeriWidgetProvider.pushState(
-                    this@PlaybackService,
-                    md?.title?.toString(),
-                    md?.artist?.toString(),
-                    player.isPlaying
-                )
-
-                val curId = mediaItem?.mediaId
-                val loudness = curId?.let { RustCore.getCachedStream(it)?.loudnessDb }
-                audioEffects.applyLoudnessNormalization(currentSettings.normalizeVolume, loudness)
-
-                // Preload next online track URL in background for gapless transitions
-                preloadJob?.cancel()
-                val nextIdx = player.nextMediaItemIndex
-                if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until player.mediaItemCount) {
-                    val nextItem = player.getMediaItemAt(nextIdx)
-                    val nextUri = nextItem.localConfiguration?.uri
-                    if (nextUri?.scheme == SCHEME) {
-                        val nextId = nextItem.mediaId
-                        if (nextId.isNotEmpty()) {
-                            preloadJob = serviceScope.launch(Dispatchers.IO) {
-                                runCatching { RustCore.streamUrlBlocking(nextId) }
-                            }
-                        }
-                    }
-                }
-            }
-
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY) {
-                    retryAttempt = 0
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                val currentItem = player.currentMediaItem ?: return
-                val videoId = currentItem.mediaId
-                val cached = if (videoId.isNotEmpty()) RustCore.getCachedStream(videoId) else null
-                val alreadyHls = currentItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8
-                val httpError = findHttpError(error)
-                val httpStatus = httpError?.responseCode
-                val refused = httpStatus == 403
-                val isNetworkIo = hasCause<HttpDataSource.HttpDataSourceException>(error) ||
-                    hasCause<IOException>(error)
-
-                val attempt = if (refused) refusals.next(videoId, player.currentPosition) else retryAttempt
-
-                val action = PlaybackPolicy.classifyPlaybackError(
-                    isHlsCached = cached?.isHls == true,
-                    alreadyHls = alreadyHls,
-                    httpStatusCode = httpStatus,
-                    isNetworkIo = isNetworkIo,
-                    attempt = attempt,
-                    isWifiOnlyBlocked = hasCause<WifiOnlyBlockedException>(error)
-                )
-
-                if (refused) RustCore.onStreamRefused(httpError?.dataSpec?.uri?.toString(), videoId)
-
-                when (action) {
-                    PlaybackFailureAction.SWITCH_TO_HLS -> {
-                        val idx = player.currentMediaItemIndex
-                        val pos = player.currentPosition.coerceAtLeast(0L)
-                        val hlsItem = currentItem.buildUpon()
-                            .setMimeType(MimeTypes.APPLICATION_M3U8)
-                            .build()
-                        player.replaceMediaItem(idx, hlsItem)
-                        player.seekTo(idx, pos)
-                        player.prepare()
-                        player.play()
-                    }
-                    PlaybackFailureAction.RETRY_WITH_INVALIDATION -> {
-                        if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
-                        scheduleRetry(player, attempt, resume = !refused)
-                    }
-                    PlaybackFailureAction.RETRY_TRANSIENT -> {
-                        scheduleRetry(player)
-                    }
-                    PlaybackFailureAction.FATAL -> {
-                        if (refused) refusals.reset()
-                        if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
-                    }
-                }
-            }
-        })
+        serviceScope.launch {
+            PlaybackControls.sleepAtTrackEnd.collect { deck.player.pauseAtEndOfMediaItems = it }
+        }
+        restoreQueue(current)
+        serviceScope.launch {
+            Casting.target.collectLatest { device -> if (device == null) castOff() else castTo(device) }
+        }
 
         val sessionActivityPendingIntent = PendingIntent.getActivity(
             this,
@@ -303,15 +229,475 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        mediaLibrarySession = MediaLibrarySession.Builder(this, player, AeriLibraryCallback())
+        mediaLibrarySession = MediaLibrarySession.Builder(this, current, AeriLibraryCallback())
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
+    }
+
+    private fun createDeck(): Deck {
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+                if (PlaybackPolicy.mayRepeatRequest(findHttpError(info.exception)?.responseCode)) super.getRetryDelayMsFor(info)
+                else C.TIME_UNSET
+        }
+
+        val sound = SoundProcessor()
+        // The sound chain needs decoded PCM, so audio offload stays off.
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(sound)).build()
+        }
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(
+                MusicVideoSourceFactory(
+                    DefaultMediaSourceFactory(soundSource).setLoadErrorHandlingPolicy(loadErrorPolicy),
+                    // Pictures would push every song out of the cache, so they are not kept.
+                    DefaultMediaSourceFactory(pictureSource).setLoadErrorHandlingPolicy(loadErrorPolicy)
+                )
+            )
+            .setAudioAttributes(MusicAudio, false)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+        // Only a visible player screen asks for the picture, so nothing is loaded for it in the background.
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
+        player.skipSilenceEnabled = currentSettings.skipSilence
+        player.addListener(SongListener(player))
+        return Deck(player, sound)
+    }
+
+    /** Follows one player, but only acts while it is the one in use. */
+    private inner class SongListener(private val player: Player) : Player.Listener {
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            if (player !== current) return
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                scheduleQueueSave(player)
+                extendQueueIfNeeded(player)
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (player !== current) return
+            if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                PlaybackControls.sleepAtTrackEnd.value = false
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (player !== current) return
+            if (isPlaying && playTracker.isIdle) playTracker.moveTo(player.currentMediaItem?.toTrack(), false)
+            playTracker.setDuration(player.duration)
+            playTracker.setPlaying(isPlaying)
+            if (isPlaying) {
+                startTicking()
+                extendQueueIfNeeded(player)
+            } else {
+                tickJob?.cancel()
+                crossfader.finish()
+                saveProgress(player)
+            }
+            val md = player.currentMediaItem?.mediaMetadata
+            AeriWidgetProvider.pushState(
+                this@PlaybackService,
+                md?.title?.toString(),
+                md?.artist?.toString(),
+                isPlaying
+            )
+        }
+
+        // A shared song gets its real name while it is already loaded.
+        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+            if (player !== current) return
+            val md = player.currentMediaItem?.mediaMetadata
+            AeriWidgetProvider.pushState(
+                this@PlaybackService,
+                md?.title?.toString(),
+                md?.artist?.toString(),
+                player.isPlaying
+            )
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (player !== current) return
+            // Switching a stream to HLS replaces the item but not the song.
+            val sameSong = reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+                mediaItem?.mediaId == audibleTrackId
+            if (sameSong) return
+            crossfader.finish()
+            val byHand = reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK ||
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+            songChanged(mediaItem, byHand)
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (player !== current) return
+            if (playbackState == Player.STATE_READY) {
+                retryAttempt = 0
+                playTracker.setDuration(player.duration)
+                // The stream's loudness is only known once it has been opened.
+                applySound(player)
+            } else if (playbackState == Player.STATE_ENDED) {
+                record(playTracker.moveTo(null, false))
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            if (player !== current) return
+            val currentItem = player.currentMediaItem ?: return
+            val videoId = currentItem.streamId
+            val cached = if (videoId.isNotEmpty()) RustCore.getCachedStream(videoId) else null
+            val alreadyHls = currentItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8
+            val httpError = findHttpError(error)
+            val httpStatus = httpError?.responseCode
+            val refused = httpStatus == 403
+            val isNetworkIo = hasCause<HttpDataSource.HttpDataSourceException>(error) ||
+                hasCause<IOException>(error)
+
+            val attempt = if (refused) refusals.next(videoId, player.currentPosition) else retryAttempt
+
+            val action = PlaybackPolicy.classifyPlaybackError(
+                isHlsCached = cached?.isHls == true && currentItem.videoId == null,
+                alreadyHls = alreadyHls,
+                httpStatusCode = httpStatus,
+                isNetworkIo = isNetworkIo,
+                attempt = attempt,
+                isWifiOnlyBlocked = hasCause<WifiOnlyBlockedException>(error)
+            )
+
+            if (refused) RustCore.onStreamRefused(httpError?.dataSpec?.uri?.toString(), videoId)
+
+            when (action) {
+                PlaybackFailureAction.SWITCH_TO_HLS -> {
+                    val idx = player.currentMediaItemIndex
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    val hlsItem = currentItem.buildUpon()
+                        .setMimeType(MimeTypes.APPLICATION_M3U8)
+                        .build()
+                    player.replaceMediaItem(idx, hlsItem)
+                    player.seekTo(idx, pos)
+                    player.prepare()
+                    player.play()
+                }
+                PlaybackFailureAction.RETRY_WITH_INVALIDATION -> {
+                    if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
+                    scheduleRetry(player, attempt, resume = !refused)
+                }
+                PlaybackFailureAction.RETRY_TRANSIENT -> {
+                    scheduleRetry(player)
+                }
+                PlaybackFailureAction.FATAL -> {
+                    if (refused) refusals.reset()
+                    if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
+                    if (currentItem.videoId != null) backToSong(player, currentItem)
+                }
+            }
+        }
+
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (player === current && reason == Player.DISCONTINUITY_REASON_SEEK) crossfader.finish()
+        }
+    }
+
+    /** Everything that follows from another song being the one that plays. */
+    private fun songChanged(mediaItem: MediaItem?, byHand: Boolean) {
+        val player = current
+        retryJob?.cancel()
+        retryAttempt = 0
+        audibleTrackId = mediaItem?.mediaId
+        record(playTracker.moveTo(mediaItem?.toTrack(), byHand))
+        if (PlaybackControls.abLoop.value?.trackId != mediaItem?.mediaId) PlaybackControls.abLoop.value = null
+        followTrackPreference(player, mediaItem?.toTrack())
+        scheduleQueueSave(player)
+        extendQueueIfNeeded(player)
+
+        val md = mediaItem?.mediaMetadata
+        AeriWidgetProvider.pushState(
+            this@PlaybackService,
+            md?.title?.toString(),
+            md?.artist?.toString(),
+            player.isPlaying
+        )
+
+        // Preload next online track URL in background for gapless transitions
+        preloadJob?.cancel()
+        val nextIdx = player.nextMediaItemIndex
+        if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until player.mediaItemCount) {
+            val nextItem = player.getMediaItemAt(nextIdx)
+            val nextUri = nextItem.localConfiguration?.uri
+            if (nextUri?.scheme == SCHEME) {
+                val nextId = nextItem.mediaId
+                if (nextId.isNotEmpty()) {
+                    preloadJob = serviceScope.launch(Dispatchers.IO) {
+                        runCatching { RustCore.streamUrlBlocking(nextId) }
+                    }
+                }
+            }
+        }
+    }
+
+    /** The next song has started on [next], so from now on that deck is the player. */
+    private fun moveTo(next: Deck) {
+        deck = next
+        next.player.skipSilenceEnabled = currentSettings.skipSilence
+        next.player.pauseAtEndOfMediaItems = PlaybackControls.sleepAtTrackEnd.value
+        mediaLibrarySession?.player = next.player
+        songChanged(next.player.currentMediaItem, byHand = false)
+        playTracker.setDuration(next.player.duration)
+    }
+
+    // --- Playing on a TV ---
+    private suspend fun castTo(device: CastDevice) {
+        castOff()
+        Casting.status.value = CastStatus.Connecting(device)
+        // Outlives this service, so that it can still say goodbye to the TV.
+        val connection = CastConnection(device, application.mixDept.appScope) { event -> serviceScope.launch { onCastEvent(device, event) } }
+        val relay = try {
+            connection.open()
+            MediaRelay(connection.localAddress ?: throw IOException("Not connected"), soundSource)
+        } catch (e: CancellationException) {
+            connection.close()
+            Casting.status.value = CastStatus.Off
+            throw e
+        } catch (_: IOException) {
+            connection.close()
+            Casting.status.value = CastStatus.Off
+            application.mixDept.messages.show("Can't connect to ${device.name}. Check that it's on and uses the same Wi-Fi.")
+            Casting.target.compareAndSet(device, null)
+            return
+        }
+        crossfader.finish()
+        crossfader.forget()
+        val phone = deck.player
+        val order = if (phone.shuffleModeEnabled) crossfader.playOrder(phone).toList() else (0 until phone.mediaItemCount).toList()
+        val tv = CastPlayer(this, connection, relay, ::castSource, { RustCore.invalidateStreamCache(it.mediaId) }, application.mixDept.messages::show)
+        if (order.isNotEmpty()) {
+            tv.setMediaItems(order.map { phone.getMediaItemAt(it).withoutVideo() }, order.indexOf(phone.currentMediaItemIndex), phone.currentPosition)
+        }
+        tv.repeatMode = phone.repeatMode
+        tv.playWhenReady = phone.playWhenReady && phone.playbackState != Player.STATE_ENDED
+        tv.addListener(SongListener(tv))
+        playTracker.setPlaying(false)
+        cast = tv
+        mediaLibrarySession?.player = tv
+        phone.stop()
+        phone.clearMediaItems()
+        // An idle player is one the listener had not started yet.
+        if (tv.mediaItemCount > 0) tv.prepare()
+        volumeAtStart?.let(tv::onVolume)
+        Casting.status.value = CastStatus.On(device)
+    }
+
+    /** Back to this phone, paused at the same place, because nobody expects sudden sound from it. */
+    private fun castOff() {
+        val tv = cast ?: return
+        val items = (0 until tv.mediaItemCount).map(tv::getMediaItemAt)
+        val index = tv.currentMediaItemIndex
+        val position = tv.currentPosition
+        val phone = deck.player
+        playTracker.setPlaying(false)
+        cast = null
+        tickJob?.cancel()
+        phone.playWhenReady = false
+        phone.volume = 1f
+        phone.shuffleModeEnabled = false
+        phone.repeatMode = tv.repeatMode
+        if (items.isNotEmpty()) {
+            phone.setMediaItems(items, index, position)
+            phone.prepare()
+        }
+        mediaLibrarySession?.player = phone
+        tv.release()
+        volumeAtStart = null
+        Casting.status.value = CastStatus.Off
+    }
+
+    /** The TV reports its volume while it connects, before there is a player to tell. */
+    private var volumeAtStart: Float? = null
+
+    private fun onCastEvent(device: CastDevice, event: CastEvent) {
+        if (event is CastEvent.Volume) volumeAtStart = event.level
+        val tv = cast ?: return
+        when (event) {
+            is CastEvent.Playback -> tv.onPlayback(event.value)
+            is CastEvent.Volume -> tv.onVolume(event.level)
+            is CastEvent.LoadFailed -> tv.onLoadFailed(event.requestId)
+            CastEvent.Ended -> if (Casting.target.compareAndSet(device, null)) {
+                application.mixDept.messages.show("${device.name} stopped playing MIX DEPT. The music is paused on this phone.")
+            }
+        }
+    }
+
+    private fun MediaItem.withoutVideo(): MediaItem = if (videoId == null) this else toTrack()?.let { withTrack(it, videoId = null) } ?: this
+
+    private fun castSource(item: MediaItem): CastSource {
+        item.localUri?.let { local ->
+            val uri = Uri.parse(local)
+            return CastSource(uri, contentResolver.getType(uri) ?: "audio/mpeg")
+        }
+        val quality = when (currentSettings.audioQuality) {
+            app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
+            app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
+            else -> "auto"
+        }
+        val stream = RustCore.streamUrlBlocking(item.mediaId, quality)
+        // A playlist of live pieces, whose addresses the TV could not open.
+        if (stream.isHls) throw IOException("Can't relay HLS")
+        return CastSource(trackUri(item.mediaId), stream.mimeType.substringBefore(';').ifBlank { "audio/mp4" })
+    }
+
+    /** A broken video must not stop the music. */
+    private fun backToSong(player: Player, item: MediaItem) {
+        val track = item.toTrack() ?: return
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val index = player.currentMediaItemIndex
+        player.replaceMediaItem(index, item.withTrack(track, videoId = null))
+        player.seekTo(index, position)
+        player.prepare()
+        application.mixDept.messages.show("The video stopped working, so the song plays without it.")
+    }
+
+    // --- Sound ---
+    private fun applySound(player: Player) {
+        val loudness = player.currentMediaItem?.streamId?.let { RustCore.getCachedStream(it)?.loudnessDb }
+        val next = SoundMapper.toConfig(currentSettings, trackPreference, loudness)
+        if (deck.sound.config != next) deck.sound.config = next
+        val speed = trackPreference?.speed ?: currentSettings.playbackSpeed
+        if (player.playbackParameters.speed != speed) player.setPlaybackSpeed(speed)
+    }
+
+    /** Applies this track's own settings, now and whenever they change while it plays. */
+    private fun followTrackPreference(player: Player, track: Track?) {
+        preferenceJob?.cancel()
+        trackPreference = null
+        applySound(player)
+        if (track == null) return
+        preferenceJob = serviceScope.launch {
+            var first = true
+            libraryRepository.observeTrackPreference(track.id).collect { preference ->
+                trackPreference = preference
+                applySound(player)
+                if (first && currentSettings.resumeLongTracks && player.currentPosition < 3_000L) {
+                    PlaybackRules.resumePosition(preference?.resumePositionMs, (track.durationSec ?: 0) * 1000L)
+                        ?.let(player::seekTo)
+                }
+                first = false
+            }
+        }
+    }
+
+    // --- Things that depend on the playback position ---
+    private fun startTicking() {
+        tickJob?.cancel()
+        if (PlaybackControls.sleepDeadline.value?.let { it <= SystemClock.elapsedRealtime() } == true) {
+            PlaybackControls.cancelSleep()
+        }
+        tickJob = serviceScope.launch {
+            var saved = SystemClock.elapsedRealtime()
+            while (true) {
+                val position = current.currentPosition
+                PlaybackControls.abLoop.value?.let { if (it.shouldJumpBack(position)) current.seekTo(it.startMs) }
+                val sleepLeft = PlaybackControls.sleepDeadline.value?.minus(SystemClock.elapsedRealtime())
+                val sleep = sleepLeft?.let(PlaybackRules::sleepVolume) ?: 1f
+                val overlap = if (cast != null) 1f else crossfader.tick(
+                    deck, currentSettings.crossfadeSeconds,
+                    allowed = PlaybackControls.abLoop.value == null && !PlaybackControls.sleepAtTrackEnd.value, outgoingLimit = sleep
+                )
+                // The crossfade may just have replaced the player.
+                val player = current
+                val fade = PlaybackRules.fadeVolume(player.currentPosition, player.duration, currentSettings.fadeSeconds * 1000L)
+                player.volume = fade * overlap * sleep
+                if (sleepLeft != null && sleepLeft <= 0L) {
+                    PlaybackControls.cancelSleep()
+                    player.pause()
+                    player.volume = 1f
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (now - saved >= 5_000L) {
+                    saved = now
+                    saveProgress(player)
+                }
+                delay(if (crossfader.isOverlapping) 40 else 200)
+            }
+        }
+    }
+
+    private fun saveProgress(player: Player) {
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val duration = player.duration
+        val track = player.currentMediaItem?.toTrack() ?: return
+        application.mixDept.appScope.launch {
+            libraryRepository.updateCurrentQueuePosition(position)
+            if (duration >= PlaybackRules.LONG_TRACK_MS) {
+                libraryRepository.editTrackPreference(track) { it.copy(resumePositionMs = position) }
+            }
+        }
+    }
+
+    private fun record(play: FinishedPlay?) {
+        if (play == null || currentSettings.historyPaused) return
+        application.mixDept.appScope.launch { libraryRepository.recordPlay(play) }
+    }
+
+    // --- Queue ---
+    private fun restoreQueue(player: Player) {
+        serviceScope.launch {
+            val (tracks, index, position) = libraryRepository.restoreQueueSnapshot() ?: return@launch
+            // Something may have started playing while the saved queue was loading.
+            if (player.mediaItemCount == 0) player.setMediaItems(tracks.map { it.toMediaItem() }, index, position)
+        }
+    }
+
+    private fun scheduleQueueSave(player: Player) {
+        saveQueueJob?.cancel()
+        saveQueueJob = serviceScope.launch {
+            delay(600)
+            val tracks = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).toTrack() }
+            if (tracks.isNotEmpty()) {
+                libraryRepository.saveQueueSnapshot(tracks, player.currentMediaItemIndex, player.currentPosition)
+            }
+        }
+    }
+
+    /** Adds similar tracks when the queue is about to run out, and names a shared song that has no name yet. */
+    private fun extendQueueIfNeeded(player: Player) {
+        val seed = player.currentMediaItem?.toTrack() ?: return
+        if (!player.playWhenReady || extendJob?.isActive == true) return
+        val runsOut = PlaybackRules.shouldExtendQueue(
+            enabled = currentSettings.autoplay,
+            isLocal = seed.isLocal,
+            repeatMode = player.repeatMode,
+            shuffled = player.shuffleModeEnabled,
+            hasNext = player.hasNextMediaItem(),
+            index = player.currentMediaItemIndex,
+            count = player.mediaItemCount
+        )
+        if (!runsOut && !seed.isUnnamed) return
+        extendJob = serviceScope.launch {
+            val similar = try {
+                RustCore.radio(seed.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            // The listener may have started something else in the meantime.
+            val item = player.currentMediaItem?.takeIf { it.mediaId == seed.id } ?: return@launch
+            val named = seed.namedFrom(similar)
+            if (named != seed) {
+                val details = item.withTrack(named).mediaMetadata
+                player.replaceMediaItem(player.currentMediaItemIndex, item.buildUpon().setMediaMetadata(details).build())
+            }
+            if (!runsOut) return@launch
+            val queued = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet()
+            player.addMediaItems(similar.filter { it.id !in queued && !currentSettings.isBlocked(it.id) }.map { it.toMediaItem(autoplay = true) })
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val player = mediaLibrarySession?.player
         when (intent?.action) {
-            ACTION_TOGGLE -> player?.let { if (it.isPlaying) it.pause() else it.play() }
+            ACTION_TOGGLE -> player?.let { Util.handlePlayPauseButtonAction(it) }
             ACTION_NEXT -> player?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() }
             ACTION_PREV -> player?.let {
                 if (it.currentPosition > 3000L) it.seekTo(0L)
@@ -372,9 +758,27 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             val resolved = mediaItems.map { item ->
                 if (item.localConfiguration != null) item
-                else item.buildUpon().setUri(trackUri(item.mediaId)).build()
+                else item.buildUpon().setUri(playableUri(item.mediaId, item.localUri, item.videoId)).build()
             }.toMutableList()
             return Futures.immediateFuture(resolved)
+        }
+
+        /** Lets headset buttons and the system media card start the last queue again. */
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+            serviceScope.launch {
+                val saved = libraryRepository.restoreQueueSnapshot()
+                if (saved == null) {
+                    future.setException(UnsupportedOperationException("Nothing to resume"))
+                } else {
+                    val (tracks, index, position) = saved
+                    future.set(MediaSession.MediaItemsWithStartPosition(tracks.map { it.toMediaItem() }, index, position))
+                }
+            }
+            return future
         }
     }
 
@@ -390,24 +794,6 @@ class PlaybackService : MediaLibraryService() {
                     .build()
             )
             .build()
-
-    private fun Track.toMediaItem(): MediaItem {
-        val uri = if (isLocal && !localUri.isNullOrBlank()) Uri.parse(localUri) else trackUri(id)
-        return MediaItem.Builder()
-            .setMediaId(id)
-            .setUri(uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(title)
-                    .setArtist(artist)
-                    .setAlbumTitle(album)
-                    .setIsBrowsable(false)
-                    .setIsPlayable(true)
-                    .apply { if (thumbUrl.isNotEmpty()) setArtworkUri(Uri.parse(thumbUrl)) }
-                    .build()
-            )
-            .build()
-    }
 
     private fun findHttpError(error: Throwable): HttpDataSource.InvalidResponseCodeException? {
         var cur: Throwable? = error
@@ -430,7 +816,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Without [resume] the player keeps its own play/pause state, which survives errors. */
-    private fun scheduleRetry(player: ExoPlayer, attempt: Int = retryAttempt, resume: Boolean = true) {
+    private fun scheduleRetry(player: Player, attempt: Int = retryAttempt, resume: Boolean = true) {
         val delayMs = PlaybackPolicy.backoffDelayMs(attempt)
         retryAttempt += 1
         retryJob?.cancel()
@@ -491,10 +877,14 @@ class PlaybackService : MediaLibraryService() {
             networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
         } catch (_: Exception) {
         }
-        retryJob?.cancel()
-        preloadJob?.cancel()
+        record(playTracker.moveTo(null, false))
+        mediaLibrarySession?.player?.let(::saveProgress)
         serviceScope.cancel()
-        audioEffects.release()
+        crossfader.release()
+        if (cast != null) deck.player.release()
+        cast = null
+        Casting.target.value = null
+        Casting.status.value = CastStatus.Off
         mediaLibrarySession?.run {
             player.release()
             release()

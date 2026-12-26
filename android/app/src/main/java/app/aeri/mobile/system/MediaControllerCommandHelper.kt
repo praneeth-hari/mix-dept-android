@@ -3,6 +3,8 @@ package app.aeri.mobile.system
 import android.content.ComponentName
 import android.content.Context
 import androidx.core.content.ContextCompat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import app.aeri.mobile.PlaybackService
@@ -13,6 +15,7 @@ enum class MediaCommand {
     PREV
 }
 
+@androidx.annotation.OptIn(UnstableApi::class)
 object MediaControllerCommandHelper {
     fun dispatch(
         context: Context,
@@ -29,7 +32,7 @@ object MediaControllerCommandHelper {
                 mc = future.get()
                 if (mc.mediaItemCount > 0) {
                     when (command) {
-                        MediaCommand.TOGGLE -> if (mc.isPlaying) mc.pause() else mc.play()
+                        MediaCommand.TOGGLE -> Util.handlePlayPauseButtonAction(mc)
                         MediaCommand.NEXT -> if (mc.hasNextMediaItem()) mc.seekToNextMediaItem()
                         MediaCommand.PREV -> {
                             if (mc.currentPosition > 3000L) mc.seekTo(0L)

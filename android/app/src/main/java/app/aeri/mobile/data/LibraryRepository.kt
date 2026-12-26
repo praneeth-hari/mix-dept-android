@@ -2,13 +2,18 @@ package app.aeri.mobile.data
 
 import android.content.Context
 import android.webkit.CookieManager
+import app.aeri.mobile.ArtistRef
+import app.aeri.mobile.RustJsonParser
 import app.aeri.mobile.Track
+import app.aeri.mobile.domain.FinishedPlay
+import app.aeri.mobile.domain.SmartPlaylist
 import app.aeri.mobile.textOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 
 data class PlaylistSummary(
     val id: Long,
@@ -47,6 +52,11 @@ data class FollowedArtist(
     val followedAtMs: Long
 )
 
+data class DeletedPlaylist(
+    val playlist: PlaylistEntity,
+    val refs: List<PlaylistTrackCrossRef>
+)
+
 internal fun TrackEntity.toTrack() = Track(
     id = id,
     title = title,
@@ -56,7 +66,9 @@ internal fun TrackEntity.toTrack() = Track(
     durationSec = durationSec,
     thumbUrl = thumbUrl,
     isLocal = isLocal,
-    localUri = localUri
+    localUri = localUri,
+    artists = ArtistsJson.decode(artistsJson),
+    albumId = albumId
 )
 
 internal val Track.isUnnamed get() = title == SHARED_TRACK_TITLE && artist.isBlank()
@@ -193,8 +205,16 @@ class LibraryRepository(context: Context) {
             dao.updatePlaylistMeta(playlistId, name.trim(), description.trim(), customArtUri, System.currentTimeMillis())
         }
 
-    suspend fun deletePlaylist(playlistId: Long) = withContext(Dispatchers.IO) {
+    /** Deletes a playlist and returns what is needed to bring it back. */
+    suspend fun deletePlaylist(playlistId: Long): DeletedPlaylist? = withContext(Dispatchers.IO) {
+        val playlist = dao.getPlaylistOnce(playlistId) ?: return@withContext null
+        val refs = dao.getPlaylistRefs(playlistId)
         dao.deletePlaylist(playlistId)
+        DeletedPlaylist(playlist, refs)
+    }
+
+    suspend fun restorePlaylist(deleted: DeletedPlaylist) = withContext(Dispatchers.IO) {
+        dao.restorePlaylist(deleted.playlist, deleted.refs)
     }
 
     suspend fun addTrackToPlaylist(playlistId: Long, track: Track) = withContext(Dispatchers.IO) {
@@ -207,6 +227,14 @@ class LibraryRepository(context: Context) {
 
     suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: String) = withContext(Dispatchers.IO) {
         dao.deletePlaylistTrack(playlistId, trackId)
+    }
+
+    suspend fun insertTrackAt(playlistId: Long, track: Track, index: Int) = withContext(Dispatchers.IO) {
+        dao.addTrackToPlaylist(playlistId, track.toEntity(System.currentTimeMillis()))
+        val ids = dao.getPlaylistTracksOnce(playlistId).map { it.id }.toMutableList()
+        ids.remove(track.id)
+        ids.add(index.coerceIn(0, ids.size), track.id)
+        dao.replacePlaylistOrder(playlistId, ids)
     }
 
     suspend fun reorderPlaylist(playlistId: Long, orderedTrackIds: List<String>) = withContext(Dispatchers.IO) {
@@ -231,12 +259,48 @@ class LibraryRepository(context: Context) {
         id
     }
 
+    fun smartPlaylist(kind: SmartPlaylist): Flow<List<Track>> {
+        fun daysAgo(days: Int) = System.currentTimeMillis() - days * SmartPlaylist.DAY_MS
+        return when (kind) {
+            SmartPlaylist.TOP_MONTH -> dao.observeTopSince(daysAgo(30), SmartPlaylist.LIMIT)
+            SmartPlaylist.NOT_LATELY -> dao.observeLikedNotPlayedSince(daysAgo(30), SmartPlaylist.LIMIT)
+            SmartPlaylist.ADDED_WEEK -> dao.observeAddedSince(daysAgo(7), SmartPlaylist.LIMIT)
+            SmartPlaylist.FORGOTTEN -> dao.observeOftenPlayedButNotSince(daysAgo(60), 5, SmartPlaylist.LIMIT)
+            SmartPlaylist.TOP_EVER -> dao.observeTopSince(0L, SmartPlaylist.LIMIT)
+        }.map { list -> list.map { it.toTrack() } }
+    }
+
+    // --- Backup ---
+    suspend fun readBackup(): LibraryBackup = withContext(Dispatchers.IO) { dao.readBackup(System.currentTimeMillis()) }
+    suspend fun addBackup(backup: LibraryBackup) = withContext(Dispatchers.IO) { dao.addBackup(backup) }
+
     // --- History & Analytics ---
-    suspend fun recordPlay(track: Track, durationPlayedMs: Long) = withContext(Dispatchers.IO) {
-        if (durationPlayedMs >= 5_000L) {
-            dao.recordPlay(track.toEntity(System.currentTimeMillis()), durationPlayedMs)
+    suspend fun recordPlay(play: FinishedPlay) = withContext(Dispatchers.IO) {
+        if (play.isWorthKeeping) {
+            dao.recordPlay(
+                play.track.toEntity(System.currentTimeMillis()),
+                play.startedAtMs,
+                play.listenedMs,
+                play.counted,
+                play.skipped
+            )
         }
     }
+
+    /** Tracks skipped recently, with how often. */
+    suspend fun getSkipCounts(sinceMs: Long): Map<String, Int> = withContext(Dispatchers.IO) {
+        dao.getSkippedSince(sinceMs).groupingBy { it }.eachCount()
+    }
+
+    // --- Per-track preferences ---
+    fun observeTrackPreference(trackId: String): Flow<TrackPreferenceEntity?> = dao.observeTrackPreference(trackId)
+
+    suspend fun getTrackPreference(trackId: String): TrackPreferenceEntity? = withContext(Dispatchers.IO) {
+        dao.getTrackPreference(trackId)
+    }
+
+    suspend fun editTrackPreference(track: Track, edit: (TrackPreferenceEntity) -> TrackPreferenceEntity) =
+        withContext(Dispatchers.IO) { dao.editTrackPreference(track.toEntity(System.currentTimeMillis()), edit) }
 
     suspend fun getAllHistoryOnce(): List<ListeningHistoryEntity> = withContext(Dispatchers.IO) {
         dao.getAllHistoryOnce()
@@ -325,6 +389,20 @@ class LibraryRepository(context: Context) {
         thumbUrl = thumbUrl,
         isLocal = isLocal,
         localUri = localUri,
-        updatedAtMs = now
+        updatedAtMs = now,
+        artistsJson = ArtistsJson.encode(artists),
+        albumId = albumId
     )
+}
+
+internal object ArtistsJson {
+    fun encode(artists: List<ArtistRef>): String? {
+        if (artists.none { it.id != null }) return null
+        return JSONArray(artists.map { JSONObject().put("name", it.name).putOpt("id", it.id) }).toString()
+    }
+
+    fun decode(raw: String?): List<ArtistRef> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { RustJsonParser.parseArtists(JSONArray(raw)) }.getOrDefault(emptyList())
+    }
 }

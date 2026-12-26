@@ -128,6 +128,37 @@ async fn player_with(
     Ok(resp)
 }
 
+/// The picture of a music video, without sound. Many songs only have a still cover that YouTube
+/// sends as a square video; that is not a music video, so it counts as none.
+fn pick_video(resp: &Value, client: &Client, low: bool) -> Option<ResolvedStream> {
+    let formats = resp["streamingData"]["adaptiveFormats"].as_array()?;
+    // H.264 plays on every phone. More than 720 lines is wasted on a phone screen.
+    let order: &[u64] = if low { &[134, 133, 160] } else { &[136, 298, 135, 134, 133, 160] };
+    let f = order.iter().find_map(|&itag| {
+        formats.iter().find(|f| {
+            f["itag"] == itag && f["url"].is_string() && f["width"].is_u64() && f["width"] != f["height"]
+        })
+    })?;
+    Some(ResolvedStream {
+        url: f["url"].as_str()?.to_owned(),
+        mime_type: f["mimeType"].as_str().unwrap_or("video/mp4").to_owned(),
+        itag: f["itag"].as_u64()? as u32,
+        bitrate: f["averageBitrate"].as_u64().or_else(|| f["bitrate"].as_u64()),
+        duration_ms: f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0),
+        loudness_db: None,
+        is_hls: false,
+        user_agent: client.ua.to_owned(),
+    })
+}
+
+fn pick(resp: &Value, client: &Client, quality: &str) -> Option<ResolvedStream> {
+    match quality {
+        "video" => pick_video(resp, client, false),
+        "video-low" => pick_video(resp, client, true),
+        _ => pick_audio(resp, client, quality),
+    }
+}
+
 fn pick_audio(resp: &Value, client: &Client, quality: &str) -> Option<ResolvedStream> {
     let formats = resp["streamingData"]["adaptiveFormats"]
         .as_array()
@@ -186,7 +217,7 @@ fn pick_audio(resp: &Value, client: &Client, quality: &str) -> Option<ResolvedSt
     None
 }
 
-pub async fn resolve_audio_with_quality(
+pub async fn resolve_with_quality(
     http: &reqwest::Client,
     origin: &str,
     video_id: &str,
@@ -194,16 +225,48 @@ pub async fn resolve_audio_with_quality(
     quality: &str,
 ) -> anyhow::Result<ResolvedStream> {
     match player_with(http, origin, video_id, visitor_data, &VISIONOS).await {
-        Ok(resp) => pick_audio(&resp, &VISIONOS, quality)
-            .ok_or_else(|| anyhow::anyhow!("No audio stream in visionOS response")),
+        Ok(resp) => pick(&resp, &VISIONOS, quality)
+            .ok_or_else(|| anyhow::anyhow!("YouTube sent no {} for this song", if quality.starts_with("video") { "video" } else { "audio" })),
         Err(vision_err) => {
             // Fallback to iOS Producer (handles Made for Kids tracks).
             if let Ok(resp) = player_with(http, origin, video_id, visitor_data, &IOS_PRODUCER).await {
-                if let Some(stream) = pick_audio(&resp, &IOS_PRODUCER, quality) {
+                if let Some(stream) = pick(&resp, &IOS_PRODUCER, quality) {
                     return Ok(stream);
                 }
             }
             Err(vision_err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(itag: u64, width: u64, height: u64) -> Value {
+        json!({ "itag": itag, "url": format!("https://v.test/{itag}"), "mimeType": "video/mp4", "width": width, "height": height })
+    }
+
+    fn picked(formats: Vec<Value>, quality: &str) -> Option<u32> {
+        let resp = json!({ "streamingData": { "adaptiveFormats": formats, "hlsManifestUrl": "https://v.test/hls" } });
+        pick(&resp, &VISIONOS, quality).map(|s| s.itag)
+    }
+
+    #[test]
+    fn video_is_at_most_720_lines_and_smaller_on_low_data() {
+        let all = || vec![format(137, 1920, 1080), format(136, 1280, 720), format(134, 640, 360)];
+        assert_eq!(picked(all(), "video"), Some(136));
+        assert_eq!(picked(all(), "video-low"), Some(134));
+    }
+
+    #[test]
+    fn a_still_cover_is_not_a_video() {
+        assert_eq!(picked(vec![format(136, 720, 720), format(134, 360, 360)], "video"), None);
+        assert_eq!(picked(vec![], "video"), None);
+    }
+
+    #[test]
+    fn audio_never_picks_a_video_stream() {
+        assert_eq!(picked(vec![format(136, 1280, 720), json!({ "itag": 140, "url": "a" })], "auto"), Some(140));
     }
 }
