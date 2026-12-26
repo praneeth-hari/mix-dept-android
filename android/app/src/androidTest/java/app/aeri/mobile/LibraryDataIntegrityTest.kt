@@ -181,6 +181,35 @@ class LibraryDataIntegrityTest {
         assertEquals(1, plays().size)
     }
 
+    /** A shared link carries only the song's ID, so its stand-in name must never replace a saved one. */
+    @Test
+    fun sharedLinkNeverRenamesASavedSong() = runBlocking {
+        val saved = TrackEntity("a", "Real title", "Real artist", "Album", 200, "thumb", updatedAtMs = 1L)
+        val shared = TrackEntity("a", "Shared Track", "", updatedAtMs = 2L)
+        val id = dao.insertPlaylist(PlaylistEntity(name = "Mix"))
+        dao.addTrackToPlaylist(id, saved)
+
+        dao.saveQueueSnapshot(listOf(shared) + tracks("b"), 0, 0L)
+        dao.recordPlay(shared, 9_000L)
+        dao.addTrackToPlaylist(id, shared)
+        dao.addTracksToPlaylist(id, listOf(shared))
+        dao.toggleFavorite(shared)
+
+        assertEquals(listOf(saved), dao.getPlaylistTracksOnce(id))
+        assertEquals(listOf(saved), dao.observeFavorites().first())
+        assertEquals(listOf(saved, track("b")), dao.getSavedQueue().map { it.track })
+        assertEquals(1, plays().size)
+    }
+
+    @Test
+    fun unknownSharedSongIsSavedAndLaterGetsItsRealName() = runBlocking {
+        val shared = TrackEntity("a", "Shared Track", "", updatedAtMs = 1L)
+        dao.saveQueueSnapshot(listOf(shared), 0, 0L)
+        assertEquals(listOf(shared), dao.getSavedQueue().map { it.track })
+        dao.recordPlay(track("a"), 9_000L)
+        assertEquals(listOf(track("a")), dao.getAllTracksOnce())
+    }
+
     @Test
     fun deliberateDeletionsStillWork() = runBlocking {
         val kept = newPlaylist("a", "b")

@@ -33,6 +33,11 @@ data class TrackEntity(
     @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+/** A shared link carries only the song's ID, so an unknown song gets this name until its real one is saved. */
+const val SHARED_TRACK_TITLE = "Shared Track"
+
+private val TrackEntity.isUnnamed get() = title == SHARED_TRACK_TITLE && artist.isBlank()
+
 @Entity(
     tableName = "favorites",
     foreignKeys = [
@@ -185,10 +190,23 @@ interface LibraryDao {
     // Never REPLACE here: it deletes the old row first, and the cascading foreign keys then delete
     // the track's favorite, playlist entries and listening history.
     @Upsert
-    suspend fun upsertTrack(track: TrackEntity)
+    suspend fun writeTracks(tracks: List<TrackEntity>)
 
-    @Upsert
-    suspend fun upsertTracks(tracks: List<TrackEntity>)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMissingTracks(tracks: List<TrackEntity>)
+
+    @Query("SELECT * FROM tracks WHERE id = :trackId")
+    suspend fun findTrack(trackId: String): TrackEntity?
+
+    /** Saves details for each track, except that an unnamed shared track never replaces a saved one. */
+    @Transaction
+    suspend fun upsertTracks(tracks: List<TrackEntity>) {
+        val (unnamed, named) = tracks.partition { it.isUnnamed }
+        writeTracks(named)
+        insertMissingTracks(unnamed)
+    }
+
+    suspend fun upsertTrack(track: TrackEntity) = upsertTracks(listOf(track))
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertFavorite(favorite: FavoriteEntity)

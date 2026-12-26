@@ -136,6 +136,10 @@ class LibraryRepository(context: Context) {
         legacyPrefs.edit().remove("favorites_json").apply()
     }
 
+    suspend fun findTrack(trackId: String): Track? = withContext(Dispatchers.IO) {
+        dao.findTrack(trackId)?.toTrack()
+    }
+
     suspend fun toggleFavorite(track: Track) = withContext(Dispatchers.IO) {
         dao.toggleFavorite(track.toEntity(System.currentTimeMillis()))
     }

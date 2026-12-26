@@ -19,6 +19,7 @@ import app.aeri.mobile.data.LibraryRepository
 import app.aeri.mobile.data.LocalMusicRepository
 import app.aeri.mobile.data.PlaylistCodec
 import app.aeri.mobile.data.PlaylistSummary
+import app.aeri.mobile.data.SHARED_TRACK_TITLE
 import app.aeri.mobile.data.SavedAlbum
 import app.aeri.mobile.data.SecureCookieStore
 import app.aeri.mobile.data.SettingsDataStore
@@ -303,8 +304,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncFromController(mc: MediaController) {
         if (mc.mediaItemCount == 0) {
             viewModelScope.launch {
-                val restored = repository.restoreQueueSnapshot()
-                if (restored != null) {
+                val saved = repository.restoreQueueSnapshot()
+                // A shared link may have been opened meanwhile; it wins over the old queue.
+                val opened = _ui.value.takeIf { it.queue.isNotEmpty() }
+                val restored = opened?.let { Triple(it.queue, it.queueIndex, it.positionMs) } ?: saved
+                if (restored != null && mc.mediaItemCount == 0) {
                     val (tracks, idx, posMs) = restored
                     _ui.value = _ui.value.copy(
                         queue = tracks,
@@ -539,6 +543,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    /** Plays a shared link, using the song's saved details when the library has them. */
+    fun playShared(videoId: String) {
+        viewModelScope.launch {
+            playTrack(repository.findTrack(videoId) ?: Track(id = videoId, title = SHARED_TRACK_TITLE, artist = ""))
         }
     }
 

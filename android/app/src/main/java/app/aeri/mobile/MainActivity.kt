@@ -122,7 +122,7 @@ fun AeriApp(
             is DeepLinkTarget.OpenSearch -> { tab = 2; vm.closeBrowse() }
             is DeepLinkTarget.OpenLibrary -> { tab = 3; vm.closeBrowse() }
             is DeepLinkTarget.PlayTrack -> {
-                vm.playTrack(Track(id = target.videoId, title = "Shared Track", artist = ""))
+                vm.playShared(target.videoId)
             }
             is DeepLinkTarget.OpenBrowse -> {
                 vm.openBrowse(target.browseId)
