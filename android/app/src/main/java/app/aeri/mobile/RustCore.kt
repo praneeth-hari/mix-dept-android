@@ -3,7 +3,6 @@ package app.aeri.mobile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 
 data class Track(
     val id: String,
@@ -57,7 +56,9 @@ data class StreamInfo(
     val durationMs: Long,
     val loudnessDb: Float? = null,
     val isHls: Boolean,
-    val userAgent: String
+    val userAgent: String,
+    /** Number of the visitor session the address was issued to. */
+    val session: Long = 0L
 )
 
 data class LyricLine(
@@ -88,7 +89,8 @@ internal object RustJsonParser {
         durationMs = d.optLong("duration_ms", 0L),
         loudnessDb = if (d.isNull("loudness_db")) null else d.optDouble("loudness_db").toFloat(),
         isHls = d.optBoolean("is_hls", false),
-        userAgent = d.optString("user_agent", "")
+        userAgent = d.optString("user_agent", ""),
+        session = d.optLong("session", 0L)
     )
 }
 
@@ -108,6 +110,7 @@ object RustCore {
     external fun nativeRadio(videoId: String, playlistId: String): String
     external fun nativeStreamUrl(videoId: String): String
     external fun nativeStreamUrlWithQuality(videoId: String, quality: String): String
+    external fun nativeRejectSession(session: Long)
     external fun nativeLyrics(title: String, artist: String, album: String, durationSec: Int): String
 
     private fun unwrap(raw: String): JSONObject = RustJsonParser.unwrap(raw)
@@ -255,34 +258,28 @@ object RustCore {
         }
     }
 
-    private data class CachedStream(val info: StreamInfo, val fetchedAtMs: Long)
-    private val streamCache = ConcurrentHashMap<String, CachedStream>()
-    private const val STREAM_CACHE_TTL_MS = 15 * 60 * 1000L
+    private val streams = StreamSource(
+        resolve = { videoId, quality ->
+            val raw = if (quality == "auto") nativeStreamUrl(videoId) else nativeStreamUrlWithQuality(videoId, quality)
+            parseStreamInfo(unwrap(raw).getJSONObject("data"))
+        },
+        rejectSession = ::nativeRejectSession
+    )
 
-    fun invalidateStreamCache(videoId: String) {
-        streamCache.remove(videoId)
-    }
+    fun invalidateStreamCache(videoId: String) = streams.forget(videoId)
 
-    fun getCachedStream(videoId: String): StreamInfo? {
-        val now = System.currentTimeMillis()
-        return streamCache[videoId]?.takeIf { now - it.fetchedAtMs < STREAM_CACHE_TTL_MS }?.info
-    }
+    /** Call when YouTube answered a stream request with 403. */
+    fun onStreamRefused(url: String?, playingId: String) = streams.refused(url, playingId)
+
+    fun getCachedStream(videoId: String): StreamInfo? = streams.latest(videoId)
 
     internal fun parseStreamInfo(d: JSONObject): StreamInfo = RustJsonParser.parseStreamInfo(d)
 
     @Volatile
     var preferredQuality: String = "auto"
 
-    fun streamUrlBlocking(videoId: String, quality: String = preferredQuality): StreamInfo {
-        val cacheKey = "$videoId:$quality"
-        getCachedStream(cacheKey)?.let { return it }
-        val raw = if (quality == "auto") nativeStreamUrl(videoId) else nativeStreamUrlWithQuality(videoId, quality)
-        val d = unwrap(raw).getJSONObject("data")
-        val info = parseStreamInfo(d)
-        streamCache[cacheKey] = CachedStream(info, System.currentTimeMillis())
-        streamCache[videoId] = CachedStream(info, System.currentTimeMillis())
-        return info
-    }
+    fun streamUrlBlocking(videoId: String, quality: String = preferredQuality): StreamInfo =
+        streams.get(videoId, quality)
 
     suspend fun streamUrl(videoId: String): StreamInfo = withContext(Dispatchers.IO) {
         streamUrlBlocking(videoId)

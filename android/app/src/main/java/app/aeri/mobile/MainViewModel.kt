@@ -95,6 +95,8 @@ data class UiState(
     val errorMessage: String? = null
 )
 
+private const val PLAYBACK_FAILED = "Playback failed"
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = LibraryRepository(application)
     private val settingsStore = SettingsDataStore(application)
@@ -228,6 +230,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mc.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _ui.value = _ui.value.copy(isPlaying = isPlaying)
+                    // A retry worked, so the failure message no longer holds.
+                    if (isPlaying && _ui.value.errorMessage?.startsWith(PLAYBACK_FAILED) == true) clearError()
                     if (!isPlaying) {
                         flushCurrentPlayTime(mc.currentPosition)
                     }
@@ -278,7 +282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 override fun onPlayerError(error: PlaybackException) {
                     _ui.value = _ui.value.copy(
                         isBuffering = false,
-                        errorMessage = "Playback failed: ${error.cause?.message ?: error.message}"
+                        errorMessage = "$PLAYBACK_FAILED: ${error.cause?.message ?: error.message}"
                     )
                 }
             })
