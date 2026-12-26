@@ -116,6 +116,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     private var controller: MediaController? = null
+
+    /** Set when something was played before the player connected; holds the shuffle choice. */
+    private var shuffleOnConnect: Boolean? = null
     private var sleepJob: Job? = null
     private var suggestionJob: Job? = null
     private var searchJob: Job? = null
@@ -226,7 +229,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@addListener
             }
             controller = mc
-            syncFromController(mc)
+            val shuffle = shuffleOnConnect
+            if (shuffle == null) syncFromController(mc) else startQueue(mc, shuffle)
+            shuffleOnConnect = null
 
             mc.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -304,10 +309,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncFromController(mc: MediaController) {
         if (mc.mediaItemCount == 0) {
             viewModelScope.launch {
-                val saved = repository.restoreQueueSnapshot()
-                // A shared link may have been opened meanwhile; it wins over the old queue.
-                val opened = _ui.value.takeIf { it.queue.isNotEmpty() }
-                val restored = opened?.let { Triple(it.queue, it.queueIndex, it.positionMs) } ?: saved
+                val restored = repository.restoreQueueSnapshot()
+                // A shared link may have started playing while the old queue was loading.
                 if (restored != null && mc.mediaItemCount == 0) {
                     val (tracks, idx, posMs) = restored
                     _ui.value = _ui.value.copy(
@@ -514,17 +517,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastLoggedTrack = track
         lastLoggedPosMs = 0L
 
-        if (mc != null) {
+        if (mc == null) {
+            shuffleOnConnect = shuffle
+        } else if (sameQueue && mc.mediaItemCount == queue.size) {
             mc.shuffleModeEnabled = shuffle
-            if (sameQueue && mc.mediaItemCount == queue.size) {
-                mc.seekTo(idx, 0L)
-                mc.prepare()
-                mc.play()
-            } else {
-                mc.setMediaItems(queue.map { it.toMediaItem() }, idx, 0L)
-                mc.prepare()
-                mc.play()
-            }
+            mc.seekTo(idx, 0L)
+            mc.prepare()
+            mc.play()
+        } else {
+            startQueue(mc, shuffle)
         }
 
         fetchLyrics(track)
@@ -544,6 +545,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    private fun startQueue(mc: MediaController, shuffle: Boolean) {
+        mc.shuffleModeEnabled = shuffle
+        mc.setMediaItems(_ui.value.queue.map { it.toMediaItem() }, _ui.value.queueIndex, 0L)
+        mc.prepare()
+        mc.play()
     }
 
     /** Plays a shared link, using the song's saved details when the library has them. */
