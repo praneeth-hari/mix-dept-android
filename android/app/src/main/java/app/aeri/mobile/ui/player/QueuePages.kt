@@ -1,5 +1,6 @@
 package app.aeri.mobile.ui.player
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,15 +13,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.Track
@@ -28,6 +30,7 @@ import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.state.Loadable
 import app.aeri.mobile.state.PlayerState
 import app.aeri.mobile.ui.LocalActions
+import app.aeri.mobile.ui.TrackMenuContext
 import app.aeri.mobile.ui.components.DragHandle
 import app.aeri.mobile.ui.components.LoadableContent
 import app.aeri.mobile.ui.components.MessageState
@@ -46,6 +49,27 @@ fun UpNextPage(state: PlayerState, settings: AppSettings) {
     val player = actions.player
     val reorder = rememberReorderState(state.upcoming) { it.key }
     LazyColumn(Modifier.fillMaxSize(), state = reorder.list, contentPadding = PaddingValues(bottom = 24.dp)) {
+        item(key = "from") {
+            val from = state.from
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text(
+                    when {
+                        from != null -> "Playing from ${from.kind}"
+                        state.addedByAutoplay -> "Playing from"
+                        else -> "Now playing"
+                    },
+                    style = Mix.type.bodySmall, color = Mix.colors.secondary
+                )
+                val name = from?.name ?: if (state.addedByAutoplay) "Similar songs" else ""
+                if (name.isNotBlank()) Text(name, style = Mix.type.titleMedium, color = Mix.colors.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        item(key = "autoplay") {
+            SwitchRow("Autoplay similar songs", "Keeps music going when the queue runs out", settings.autoplay, { on ->
+                actions.library.updateSettings { it.setAutoplay(on) }
+            })
+        }
+        state.track?.let { track -> item(key = "current") { TrackRow(track, player::togglePlay) } }
         item(key = "bar") {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(songCount(state.upcoming.size) + " up next", style = Mix.type.bodyMedium, color = Mix.colors.secondary, modifier = Modifier.weight(1f))
@@ -61,21 +85,18 @@ fun UpNextPage(state: PlayerState, settings: AppSettings) {
             MessageState(Icons.AutoMirrored.Rounded.QueueMusic, "Nothing up next", "Open the menu on any song and choose “Add to queue”.")
         }
         itemsIndexed(reorder.items, key = { _, e -> e.key }) { i, entry ->
+            val remove = TrackMenuContext("Remove from queue") { player.removeUpcoming(entry) }
             TrackRow(
                 entry.track,
                 { player.playUpcoming(entry) },
                 Modifier.reorderRow(reorder, entry.key),
                 detail = if (entry.addedByAutoplay) "Autoplay • ${entry.track.artist}" else null,
+                menuContext = remove,
                 trailing = {
-                    MixIconButton(Icons.Rounded.Close, "Remove ${entry.track.title} from queue", { player.removeUpcoming(entry) }, size = 18.dp)
+                    MixIconButton(Icons.Rounded.MoreVert, "Options for ${entry.track.title}", { actions.showTrackMenu(entry.track, remove) }, size = 20.dp)
                     DragHandle(reorder, entry.key, entry.track.title, i, reorder.items.size, player::moveUpcoming)
                 }
             )
-        }
-        item(key = "autoplay") {
-            SwitchRow("Autoplay similar songs", "Keeps music going when the queue runs out", settings.autoplay, { on ->
-                actions.library.updateSettings { it.setAutoplay(on) }
-            })
         }
     }
 }

@@ -1,5 +1,11 @@
 package app.aeri.mobile.ui.components
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.scrollBy
@@ -27,7 +33,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DragHandle
-import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QueueMusic
@@ -37,6 +42,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +55,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -65,7 +75,9 @@ import androidx.compose.ui.zIndex
 import app.aeri.mobile.Card
 import app.aeri.mobile.Shelf
 import app.aeri.mobile.Track
+import app.aeri.mobile.playback.PlayingFrom
 import app.aeri.mobile.ui.LocalActions
+import app.aeri.mobile.ui.LocalHiddenSongs
 import app.aeri.mobile.ui.TrackMenuContext
 import app.aeri.mobile.ui.theme.Mix
 import app.aeri.mobile.ui.theme.Radius
@@ -74,7 +86,34 @@ import kotlinx.coroutines.launch
 
 /** The playing track, so any list can mark it without every screen passing it down. */
 val LocalCurrentTrackId = staticCompositionLocalOf<String?> { null }
+/** Whether the bars on the playing track move. */
+val LocalMusicMoving = compositionLocalOf { false }
 val LocalCompactRows = staticCompositionLocalOf { false }
+
+/** "6 hr 17 min" for a whole list. */
+fun formatLength(seconds: Int): String {
+    val minutes = (seconds + 30) / 60
+    return if (minutes >= 60) "${minutes / 60} hr ${minutes % 60} min" else "$minutes min"
+}
+
+/** Bars that dance on the song that is playing and rest when it is paused. */
+@Composable
+private fun PlayingBars(color: Color, modifier: Modifier = Modifier) {
+    val moving = LocalMusicMoving.current && !Mix.reducedMotion
+    val heights: List<State<Float>> = if (moving) {
+        val beat = rememberInfiniteTransition(label = "bars")
+        listOf(420, 560, 490).map { time ->
+            beat.animateFloat(0.3f, 1f, infiniteRepeatable(tween(time), RepeatMode.Reverse), label = "bar")
+        }
+    } else remember { listOf(0.45f, 0.8f, 0.6f).map { mutableFloatStateOf(it) } }
+    Canvas(modifier.size(18.dp)) {
+        val bar = size.width / 5
+        heights.forEachIndexed { i, h ->
+            val tall = size.height * h.value
+            drawRoundRect(color, Offset(i * bar * 2, size.height - tall), Size(bar, tall), CornerRadius(bar / 2))
+        }
+    }
+}
 
 fun formatTime(seconds: Int): String {
     val s = seconds.coerceAtLeast(0)
@@ -110,7 +149,13 @@ fun TrackRow(
                 onLongClickLabel = if (onLongClick == null) "Song options" else "Select",
                 scale = 0.985f
             )
-            .background(if (selected == true) colors.accent.copy(alpha = 0.14f) else Color.Transparent)
+            .background(
+                when {
+                    selected == true -> colors.accent.copy(alpha = 0.14f)
+                    current -> colors.text.copy(alpha = 0.07f)
+                    else -> Color.Transparent
+                }
+            )
             .heightIn(min = if (compact) 52.dp else 64.dp)
             .padding(start = PagePadding, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -124,10 +169,16 @@ fun TrackRow(
                 )
             }
             number != null -> Box(Modifier.width(32.dp), contentAlignment = Alignment.Center) {
-                if (current) Icon(Icons.Rounded.Equalizer, null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                if (current) PlayingBars(colors.accent)
                 else Text("$number", style = Mix.type.bodyMedium, color = colors.secondary, textAlign = TextAlign.Center)
             }
-            else -> Artwork(track.thumbUrl, Modifier.size(art), px = 160)
+            else -> Box(contentAlignment = Alignment.Center) {
+                Artwork(track.thumbUrl, Modifier.size(art), px = 160)
+                if (current) {
+                    Box(Modifier.size(art).clip(Radius.art).background(Color.Black.copy(alpha = 0.55f)))
+                    PlayingBars(Color.White)
+                }
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
@@ -247,12 +298,15 @@ fun TrackPager(tracks: List<Track>, onPlay: (Track) -> Unit) {
 @Composable
 fun ShelfSection(shelf: Shelf, subtitle: String? = null, title: String = shelf.title) {
     val actions = LocalActions.current
+    val hidden = LocalHiddenSongs.current
+    val tracks = remember(shelf, hidden) { shelf.tracks.filterNot { it.id in hidden } }
+    if (tracks.isEmpty() && shelf.cards.isEmpty()) return
     Column {
         SectionHeader(title, subtitle = subtitle, action = shelf.more?.let { "More" }) {
             shelf.more?.let(actions::openTarget)
         }
         when {
-            shelf.rows && shelf.tracks.isNotEmpty() -> TrackPager(shelf.tracks) { actions.player.play(it, shelf.tracks) }
+            shelf.rows && tracks.isNotEmpty() -> TrackPager(tracks) { actions.player.play(it, tracks, from = PlayingFrom("shelf:$title", "section", title)) }
             shelf.cards.firstOrNull()?.kind == "mood" -> LazyHorizontalGrid(
                 rows = GridCells.Fixed(3),
                 contentPadding = PaddingValues(horizontal = PagePadding),
@@ -263,7 +317,7 @@ fun ShelfSection(shelf: Shelf, subtitle: String? = null, title: String = shelf.t
                 items(shelf.cards) { card -> MoodTile(card, { actions.openCard(card) }, Modifier.width(168.dp)) }
             }
             else -> CardRow {
-                itemsIndexed(shelf.tracks) { _, t ->
+                itemsIndexed(tracks) { _, t ->
                     MusicCard(t.title, t.artist, t.thumbUrl, "track", { actions.player.play(t) }, onMore = { actions.showTrackMenu(t, null) })
                 }
                 itemsIndexed(shelf.cards) { _, c -> MusicCard(c.title, c.subtitle, c.thumbUrl, c.kind, { actions.openCard(c) }) }

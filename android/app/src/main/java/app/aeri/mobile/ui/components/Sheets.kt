@@ -1,5 +1,11 @@
 package app.aeri.mobile.ui.components
 
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.ThumbDown
+import androidx.compose.material.icons.rounded.ThumbDownOffAlt
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
@@ -141,16 +147,24 @@ fun shareLink(track: Track) = "https://music.youtube.com/watch?v=${track.id}"
 fun TrackMenuSheet(track: Track, context: TrackMenuContext?, onDismiss: () -> Unit) {
     val actions = LocalActions.current
     val liked = track.id in actions.library.favoriteIds.collectAsStateWithLifecycle().value
+    val settings = actions.library.settings.collectAsStateWithLifecycle().value
+    val disliked = settings?.dislikedSongs.orEmpty().any { it.id == track.id }
+    val hidden = settings?.hiddenSongs.orEmpty().any { it.id == track.id }
     MixSheet(onDismiss) { close ->
         TrackSummary(track)
         Spacer(Modifier.height(4.dp))
         SheetAction(Icons.AutoMirrored.Rounded.PlaylistPlay, "Play next", { close { actions.player.playNext(listOf(track)) } })
         SheetAction(Icons.AutoMirrored.Rounded.QueueMusic, "Add to queue", { close { actions.player.addToQueue(listOf(track)) } })
+        if (context != null) SheetAction(Icons.Rounded.Close, context.removeLabel, { close(context.onRemove) }, danger = true)
         SheetAction(
             if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
             if (liked) "Remove from Liked" else "Add to Liked",
             { close { actions.library.toggleFavorite(track) } },
             active = liked
+        )
+        SheetAction(
+            if (disliked) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (disliked) "Remove dislike" else "Dislike", { close { actions.dislike(track, !disliked) } },
+            detail = if (disliked) null else "Never suggest or play it by itself", active = disliked
         )
         SheetAction(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to playlist", { close { actions.showAddToPlaylist(listOf(track)) } })
         if (!track.isLocal) SheetAction(Icons.Rounded.Radio, "Start radio", { close { actions.player.startRadio(track) } })
@@ -160,8 +174,15 @@ fun TrackMenuSheet(track: Track, context: TrackMenuContext?, onDismiss: () -> Un
         track.artists.filter { it.id != null }.forEach { artist ->
             SheetAction(Icons.Rounded.Person, "Go to artist", { close { actions.openArtist(artist) } }, detail = artist.name)
         }
-        if (!track.isLocal) SheetAction(Icons.Rounded.Share, "Share", { close { actions.share(shareLink(track)) } })
-        if (context != null) SheetAction(Icons.Rounded.Close, context.removeLabel, { close(context.onRemove) }, danger = true)
+        if (!track.isLocal) {
+            SheetAction(Icons.Rounded.Share, "Share", { close { actions.share(shareLink(track)) } })
+            SheetAction(Icons.Rounded.Link, "Copy link", { close { actions.copy(shareLink(track)) } })
+        }
+        SheetAction(Icons.Rounded.Info, "Song info", { close { actions.showSongInfo(track) } })
+        if (!track.isLocal) SheetAction(
+            if (hidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff, if (hidden) "Show song again" else "Hide song",
+            { close { actions.hide(track, !hidden) } }, detail = if (hidden) null else "Leave it out of Home, suggestions and online lists"
+        )
     }
 }
 

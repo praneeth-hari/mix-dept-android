@@ -2,6 +2,7 @@ package app.aeri.mobile.state
 
 import android.app.Application
 import android.content.ComponentName
+import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -27,12 +28,19 @@ import app.aeri.mobile.domain.SmartShuffle
 import app.aeri.mobile.friendlyError
 import app.aeri.mobile.lyrics.Romanizer
 import app.aeri.mobile.mixDept
+import app.aeri.mobile.playback.MusicVideo
 import app.aeri.mobile.playback.PlaybackControls
+import app.aeri.mobile.playback.PlayingFrom
 import app.aeri.mobile.playback.isAutoplay
 import app.aeri.mobile.playback.next
+import app.aeri.mobile.playback.playingFrom
+import app.aeri.mobile.playback.streamId
 import app.aeri.mobile.playback.toMediaItem
 import app.aeri.mobile.playback.toTrack
+import app.aeri.mobile.playback.videoId
+import app.aeri.mobile.playback.withTrack
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -49,6 +57,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class QueueEntry(
     val track: Track,
@@ -64,8 +73,33 @@ data class PlayerState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val shuffle: Boolean = false,
-    val repeatMode: Int = Player.REPEAT_MODE_OFF
+    val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val from: PlayingFrom? = null,
+    val addedByAutoplay: Boolean = false,
+    /** Playing as a music video. */
+    val isVideo: Boolean = false,
+    /** Width divided by height, once the picture is known. */
+    val videoShape: Float? = null,
+    val sound: SoundInfo? = null
 )
+
+/** What the player is really decoding, for the quality label. */
+data class SoundInfo(val codec: String, val kbps: Int?, val hz: Int?) {
+    val label: String get() = listOfNotNull(codec, kbps?.let { "$it kbps" }).joinToString(" · ")
+
+    companion object {
+        fun codecName(mimeType: String?): String? = when (mimeType) {
+            null -> null
+            "audio/opus" -> "Opus"
+            "audio/vorbis" -> "Vorbis"
+            "audio/mp4a-latm" -> "AAC"
+            "audio/mpeg" -> "MP3"
+            "audio/flac" -> "FLAC"
+            "audio/raw" -> "PCM"
+            else -> mimeType.substringAfter('/').uppercase()
+        }
+    }
+}
 
 data class Progress(val positionMs: Long = 0L, val durationMs: Long = 0L) {
     val fraction: Float get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
@@ -165,8 +199,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             isPlaying = mc.isPlaying,
             isBuffering = mc.playbackState == Player.STATE_BUFFERING && mc.playWhenReady,
             shuffle = mc.shuffleModeEnabled,
-            repeatMode = mc.repeatMode
+            repeatMode = mc.repeatMode,
+            from = mc.currentMediaItem?.playingFrom,
+            addedByAutoplay = mc.currentMediaItem?.isAutoplay == true,
+            isVideo = mc.currentMediaItem?.videoId != null,
+            videoShape = mc.videoSize.takeIf { it.width > 0 && it.height > 0 }?.let { it.width * it.pixelWidthHeightRatio / it.height },
+            sound = soundInfo(mc)
         )
+    }
+
+    private var bitrateOf: Pair<String, Int>? = null
+
+    private fun soundInfo(mc: MediaController): SoundInfo? {
+        val format = mc.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }?.getTrackFormat(0) ?: return null
+        val codec = SoundInfo.codecName(format.sampleMimeType) ?: return null
+        val id = mc.currentMediaItem?.streamId.orEmpty()
+        // The address, and with it the bitrate, is forgotten after a while. The song keeps playing.
+        RustCore.getCachedStream(id)?.bitrate?.let { bitrateOf = id to (it / 1000).toInt() }
+        val kbps = bitrateOf?.takeIf { it.first == id }?.second ?: format.bitrate.takeIf { it > 0 }?.div(1000)
+        return SoundInfo(codec, kbps, format.sampleRate.takeIf { it > 0 })
     }
 
     /** Player indices after the current item, in the order they will play. */
@@ -204,17 +255,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Starting playback ---
     /** Plays [track] inside [context], or on its own with similar tracks following. */
-    fun play(track: Track, context: List<Track> = listOf(track), shuffle: Boolean = false) = withPlayer { mc ->
+    fun play(track: Track, context: List<Track> = listOf(track), shuffle: Boolean = false, from: PlayingFrom? = null) = withPlayer { mc ->
         val index = context.indexOfFirst { it.id == track.id }
         val queue = if (index < 0) listOf(track) else context
         mc.shuffleModeEnabled = shuffle
-        mc.setMediaItems(queue.map { it.toMediaItem() }, index.coerceAtLeast(0), 0L)
+        mc.setMediaItems(queue.map { it.toMediaItem(from = from) }, index.coerceAtLeast(0), 0L)
         mc.prepare()
         mc.play()
     }
 
-    fun playAll(tracks: List<Track>, shuffle: Boolean = false) {
-        if (tracks.isNotEmpty()) play(if (shuffle) tracks.random() else tracks.first(), tracks, shuffle)
+    fun playAll(tracks: List<Track>, shuffle: Boolean = false, from: PlayingFrom? = null) {
+        if (tracks.isNotEmpty()) play(if (shuffle) tracks.random() else tracks.first(), tracks, shuffle, from)
     }
 
     /** Plays a shared link at once. The playback service names an unknown song when it knows more. */
@@ -222,11 +273,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { play(app.library.findTrack(videoId) ?: Track(videoId, SHARED_TRACK_TITLE, "")) }
     }
 
-    fun startRadio(track: Track?, playlistId: String = "") {
+    fun startRadio(track: Track?, playlistId: String = "", name: String = track?.title.orEmpty()) {
         viewModelScope.launch {
             try {
-                val tracks = RustCore.radio(track?.id.orEmpty(), playlistId)
-                if (tracks.isEmpty()) messages.show("No radio found for this.") else playAll(tracks)
+                val blocked = app.settings.settings.first()
+                val tracks = RustCore.radio(track?.id.orEmpty(), playlistId).filter { it.id == track?.id || !blocked.isBlocked(it.id) }
+                if (tracks.isEmpty()) messages.show("No radio found for this.")
+                else playAll(tracks, from = PlayingFrom("radio:${track?.id ?: playlistId}", "radio", name))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -261,7 +314,82 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         PlaybackControls.abLoop.update { it.next(track.id, readProgress().positionMs) }
     }
 
+    // --- Music video ---
+    /** The video of the current song, or null when it has none or the search is still running. */
+    val video = MutableStateFlow<Pair<String, String>?>(null)
+    val openingVideo = MutableStateFlow(false)
+    private val videos = HashMap<String, String?>()
+
+    /** Looks for the song's video. Called only while the player is open, to spare YouTube requests. */
+    suspend fun findVideo(track: Track) {
+        if (track.isLocal || track.isUnnamed) return
+        if (track.id !in videos) {
+            videos[track.id] = if (MusicVideo.isItselfAVideo(track)) track.id else try {
+                MusicVideo.match(track, RustCore.search("${track.title} ${track.artist}", "videos").flatMap { it.tracks })?.id
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return // Offline, for example. The next time the player opens it looks again.
+            }
+        }
+        video.value = videos[track.id]?.let { track.id to it }
+    }
+
+    fun showVideo(on: Boolean) {
+        val track = state.value.track ?: return
+        if (!on) return swapStream(track, null)
+        val videoId = video.value?.takeIf { it.first == track.id }?.second ?: return
+        if (openingVideo.value) return
+        openingVideo.value = true
+        viewModelScope.launch {
+            try {
+                // Checked first, so a song without a picture keeps playing undisturbed.
+                withContext(Dispatchers.IO) { RustCore.videoStreamBlocking(videoId) }
+                swapStream(track, videoId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if ("no video" in e.message.orEmpty()) {
+                    videos[track.id] = null
+                    video.value = null
+                    messages.show("This song only has a cover picture, no video.")
+                } else messages.show(friendlyError(e))
+            } finally {
+                openingVideo.value = false
+            }
+        }
+    }
+
+    private fun swapStream(track: Track, videoId: String?) = withPlayer { mc ->
+        val item = mc.currentMediaItem ?: return@withPlayer
+        if (item.mediaId != track.id || item.videoId == videoId) return@withPlayer
+        val index = mc.currentMediaItemIndex
+        val position = mc.currentPosition
+        mc.replaceMediaItem(index, item.withTrack(track, videoId))
+        mc.seekTo(index, position)
+        mc.prepare()
+    }
+
+    /** Shows the picture in [view] while it is on screen. */
+    fun attachVideo(view: TextureView) = withPlayer {
+        it.setVideoTextureView(view)
+        it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false).build()
+    }
+
+    fun detachVideo(view: TextureView) = withPlayer {
+        it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
+        it.clearVideoTextureView(view)
+    }
+
     // --- Queue ---
+    /** Takes a song the listener disliked or hid out of the queue. */
+    fun dropFromQueue(track: Track) = withPlayer { mc ->
+        for (i in mc.mediaItemCount - 1 downTo 0) {
+            if (i != mc.currentMediaItemIndex && mc.getMediaItemAt(i).mediaId == track.id) mc.removeMediaItem(i)
+        }
+        if (mc.currentMediaItem?.mediaId == track.id && mc.hasNextMediaItem()) mc.seekToNextMediaItem()
+    }
+
     fun playNext(tracks: List<Track>) = withPlayer { mc ->
         if (mc.mediaItemCount == 0) return@withPlayer playAll(tracks)
         fixPlayOrder(mc)
@@ -315,7 +443,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val before = upcomingItems(mc)
                 if (before.size < 2) return@withPlayer messages.show("Add more songs to shuffle them.")
                 val order = SmartShuffle.order(before.mapNotNull { it.toTrack() }, state.value.track, plays, skips)
-                setUpcoming(mc, order.map { it.toMediaItem() })
+                val from = before.associate { it.mediaId to it.playingFrom }
+                setUpcoming(mc, order.map { it.toMediaItem(from = from[it.id]) })
                 messages.undoable("Smart shuffled: songs you finish come sooner") {
                     withPlayer { setUpcoming(it, before) }
                 }

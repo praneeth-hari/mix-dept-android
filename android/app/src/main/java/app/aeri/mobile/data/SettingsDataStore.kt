@@ -92,8 +92,27 @@ data class AppSettings(
     val lyricsSize: LyricsSize = LyricsSize.MEDIUM,
     val romanizeLyrics: Boolean = false,
     val lyricsLanguage: String = "English",
-    val historyPaused: Boolean = false
-)
+    val historyPaused: Boolean = false,
+    val hiddenSongs: List<BlockedSong> = emptyList(),
+    val dislikedSongs: List<BlockedSong> = emptyList()
+) {
+    /** Songs the app must not suggest or play by itself. */
+    fun isBlocked(id: String): Boolean = hiddenSongs.any { it.id == id } || dislikedSongs.any { it.id == id }
+}
+
+/** A song the listener hid or disliked. The name is kept so it can be listed in Settings. */
+data class BlockedSong(val id: String, val title: String, val artist: String) {
+    internal fun encode() = listOf(id, title, artist).joinToString(SEPARATOR) { it.replace(SEPARATOR, " ") }
+
+    internal companion object {
+        private const val SEPARATOR = "\u001F"
+
+        fun decodeAll(raw: Set<String>?): List<BlockedSong> = raw.orEmpty().mapNotNull {
+            val parts = it.split(SEPARATOR)
+            if (parts.size == 3 && parts[0].isNotEmpty()) BlockedSong(parts[0], parts[1], parts[2]) else null
+        }.sortedBy { it.title.lowercase() }
+    }
+}
 
 class SettingsDataStore(private val context: Context) {
     private object Keys {
@@ -136,6 +155,8 @@ class SettingsDataStore(private val context: Context) {
         val ROMANIZE = booleanPreferencesKey("romanize_lyrics")
         val LYRICS_LANGUAGE = stringPreferencesKey("lyrics_language")
         val HISTORY_PAUSED = booleanPreferencesKey("history_paused")
+        val HIDDEN_SONGS = stringSetPreferencesKey("hidden_songs")
+        val DISLIKED_SONGS = stringSetPreferencesKey("disliked_songs")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { p ->
@@ -179,7 +200,9 @@ class SettingsDataStore(private val context: Context) {
             lyricsSize = enumOrDefault(p[Keys.LYRICS_SIZE], LyricsSize.MEDIUM),
             romanizeLyrics = p[Keys.ROMANIZE] ?: false,
             lyricsLanguage = p[Keys.LYRICS_LANGUAGE] ?: "English",
-            historyPaused = p[Keys.HISTORY_PAUSED] ?: false
+            historyPaused = p[Keys.HISTORY_PAUSED] ?: false,
+            hiddenSongs = BlockedSong.decodeAll(p[Keys.HIDDEN_SONGS]),
+            dislikedSongs = BlockedSong.decodeAll(p[Keys.DISLIKED_SONGS])
         )
     }
 
@@ -229,6 +252,12 @@ class SettingsDataStore(private val context: Context) {
         fun setRomanizeLyrics(v: Boolean) { prefs[Keys.ROMANIZE] = v }
         fun setLyricsLanguage(v: String) { prefs[Keys.LYRICS_LANGUAGE] = v }
         fun setHistoryPaused(v: Boolean) { prefs[Keys.HISTORY_PAUSED] = v }
+        fun setHidden(song: BlockedSong, on: Boolean) = setListed(Keys.HIDDEN_SONGS, song, on)
+        fun setDisliked(song: BlockedSong, on: Boolean) = setListed(Keys.DISLIKED_SONGS, song, on)
+        private fun setListed(key: Preferences.Key<Set<String>>, song: BlockedSong, on: Boolean) {
+            val others = BlockedSong.decodeAll(prefs[key]).filter { it.id != song.id }
+            prefs[key] = (if (on) others + song else others).mapTo(HashSet()) { it.encode() }
+        }
         fun setCompactMode(v: Boolean) { prefs[Keys.COMPACT_MODE] = v }
         fun setHapticFeedback(v: Boolean) { prefs[Keys.HAPTIC_FEEDBACK] = v }
         fun setPlayerLayout(v: PlayerLayout) { prefs[Keys.PLAYER_LAYOUT] = v.name }

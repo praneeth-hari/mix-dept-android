@@ -72,7 +72,7 @@ impl YtmApi {
         }
     }
 
-    /// Resolves a track's audio as the current session.
+    /// Resolves a track's audio, or its picture for the "video" qualities, as the current session.
     pub async fn stream(
         &self,
         http: &reqwest::Client,
@@ -80,7 +80,7 @@ impl YtmApi {
         quality: &str,
     ) -> anyhow::Result<IssuedStream> {
         let web = self.ensure_web(http).await;
-        let stream = innertube::resolve_audio_with_quality(
+        let stream = innertube::resolve_with_quality(
             http,
             &self.player_origin,
             video_id,

@@ -83,6 +83,7 @@ import app.aeri.mobile.audio.dsp.ReverbPreset
 import app.aeri.mobile.data.AccentMode
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.AudioQuality
+import app.aeri.mobile.data.BlockedSong
 import app.aeri.mobile.data.LyricsSize
 import app.aeri.mobile.data.MotionPreference
 import app.aeri.mobile.data.PlayerLayout
@@ -124,7 +125,7 @@ enum class SettingsGroup(val label: String, val detail: String, val icon: ImageV
     SOUND("Sound", "Volume leveling, balance, reverb", Icons.Rounded.GraphicEq),
     EQUALIZER("Equalizer", "10 bands, presets, bass", Icons.Rounded.Equalizer),
     LYRICS("Lyrics", "Text size, romanizing, translation", Icons.Rounded.Lyrics),
-    CONTENT("Content", "Country and Home sections", Icons.Rounded.Public),
+    CONTENT("Content", "Country, Home sections, hidden songs", Icons.Rounded.Public),
     NETWORK("Network", "Streaming quality, Wi-Fi only", Icons.Rounded.Wifi),
     LIBRARY("Library", "Music on this phone", Icons.Rounded.LibraryMusic),
     NOTIFICATIONS("Notifications", "Playback controls", Icons.Rounded.Notifications),
@@ -382,6 +383,8 @@ private fun Content(s: AppSettings) {
     HomeSection.entries.forEach { h ->
         SwitchRow(h.label, null, h.id !in s.hiddenHomeSections, { v -> set { it.setHomeSectionHidden(h.id, !v) } })
     }
+    BlockedSongs("Hidden songs", s.hiddenSongs, "Show again") { song -> set { it.setHidden(song, false) } }
+    BlockedSongs("Disliked songs", s.dislikedSongs, "Remove dislike") { song -> set { it.setDisliked(song, false) } }
     if (picking) {
         val codes = (charts.dataOrNull?.countries.orEmpty().filter { it != "ZZ" } + "US" + s.contentCountry).distinct().sortedBy(::countryName)
         MixSheet({ picking = false }, "Country") { close ->
@@ -428,6 +431,13 @@ private fun Privacy(s: AppSettings) {
     if (confirming) MixDialog("Clear listening history?", "Clear", { library.clearHistory(); confirming = false }, { confirming = false }) {
         Text("This removes every play from this phone and can't be undone.", style = Mix.type.bodyMedium)
     }
+}
+
+@Composable
+private fun BlockedSongs(title: String, songs: List<BlockedSong>, undo: String, onUndo: (BlockedSong) -> Unit) {
+    if (songs.isEmpty()) return
+    Text(title, style = Mix.type.titleMedium, color = Mix.colors.text, modifier = Modifier.padding(start = PagePadding, top = 20.dp, bottom = 4.dp))
+    songs.forEach { song -> SettingRow(song.title, song.artist) { PillButton(undo, { onUndo(song) }) } }
 }
 
 @Composable

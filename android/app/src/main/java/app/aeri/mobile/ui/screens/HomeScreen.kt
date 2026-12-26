@@ -1,5 +1,7 @@
 package app.aeri.mobile.ui.screens
 
+import app.aeri.mobile.playback.PlayingFrom
+import app.aeri.mobile.ui.LocalHiddenSongs
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -100,8 +102,9 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
     val chip by actions.catalog.homeChip.collectAsStateWithLifecycle()
     val explore by actions.catalog.explore.collectAsStateWithLifecycle()
     val because by actions.catalog.becauseYouPlayed.collectAsStateWithLifecycle()
-    val recent by actions.library.recent.collectAsStateWithLifecycle()
-    val frequent by actions.library.frequent.collectAsStateWithLifecycle()
+    val hiddenSongs = LocalHiddenSongs.current
+    val recent = actions.library.recent.collectAsStateWithLifecycle().value.filterNot { it.track.id in hiddenSongs }
+    val frequent = actions.library.frequent.collectAsStateWithLifecycle().value.filterNot { it.track.id in hiddenSongs }
     val mixes by actions.library.mixes.collectAsStateWithLifecycle()
     val artists by actions.library.artists.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
@@ -157,14 +160,15 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
                 }
                 if (shown(HomeSection.LISTEN_AGAIN) && frequent.size >= 4) item(key = "again") {
                     val tracks = frequent.map { it.track }.take(20)
-                    SectionHeader("Listen again", action = "Play all", onAction = { actions.player.playAll(tracks) })
-                    TrackPager(tracks) { actions.player.play(it, tracks) }
+                    val again = PlayingFrom("home:again", "Home", "Listen again")
+                    SectionHeader("Listen again", action = "Play all", onAction = { actions.player.playAll(tracks, from = again) })
+                    TrackPager(tracks) { actions.player.play(it, tracks, from = again) }
                 }
                 if (shown(HomeSection.MIXES) && mixes.isNotEmpty()) item(key = "mixes") {
                     SectionHeader("Your mixes", action = "Insights", onAction = { actions.nav.open(Route.Insights) })
                     CardRow {
                         items(mixes, key = { it.id }) { mix ->
-                            MusicCard(mix.title, songCount(mix.tracks.size), mix.tracks.firstOrNull()?.thumbUrl, "playlist", { actions.player.playAll(mix.tracks) })
+                            MusicCard(mix.title, songCount(mix.tracks.size), mix.tracks.firstOrNull()?.thumbUrl, "playlist", { actions.player.playAll(mix.tracks, from = PlayingFrom("mix:${mix.id}", "mix", mix.title)) })
                         }
                     }
                 }

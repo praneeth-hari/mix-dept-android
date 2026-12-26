@@ -7,6 +7,7 @@ import app.aeri.mobile.RustCore
 import app.aeri.mobile.Track
 import app.aeri.mobile.audio.MediaCacheProvider
 import app.aeri.mobile.data.AppSettings
+import app.aeri.mobile.data.BlockedSong
 import app.aeri.mobile.data.FollowedArtist
 import app.aeri.mobile.data.HistoryEntry
 import app.aeri.mobile.data.ListeningHistoryEntity
@@ -85,8 +86,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val discoveryBias = MutableStateFlow(0.5f)
 
     val mixes: StateFlow<List<PersonalizedMix>> =
-        combine(repo.favorites, repo.frequentlyPlayed, repo.recentlyPlayed, discoveryBias) { fav, freq, rec, bias ->
-            RecommendationEngine.buildPersonalizedMixes(fav, freq, rec.map { it.track }, bias)
+        combine(repo.favorites, repo.frequentlyPlayed, repo.recentlyPlayed, discoveryBias, store.settings) { fav, freq, rec, bias, s ->
+            RecommendationEngine.buildPersonalizedMixes(
+                fav.filterNot { s.isBlocked(it.id) }, freq.filterNot { s.isBlocked(it.track.id) }, rec.map { it.track }.filterNot { s.isBlocked(it.id) }, bias
+            )
         }.flowOn(Dispatchers.Default).asState(emptyList())
 
     /** Null while loading. Recomputed when history changes. */
@@ -118,7 +121,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // --- Liked songs ---
-    fun toggleFavorite(track: Track) = launch { repo.toggleFavorite(track) }
+    fun toggleFavorite(track: Track) = launch {
+        repo.toggleFavorite(track)
+        // Liking a song takes back a dislike.
+        if (settings.value?.dislikedSongs.orEmpty().any { it.id == track.id }) store.update { it.setDisliked(BlockedSong(track.id, "", ""), false) }
+    }
 
     fun likeAll(tracks: List<Track>) = launch {
         repo.bulkAddFavorites(tracks)
@@ -131,6 +138,27 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         messages.undoable(if (tracks.size == 1) "Removed from Liked" else "${tracks.size} songs removed from Liked") {
             launch { repo.bulkAddFavorites(before) }
         }
+    }
+
+    // --- Disliked and hidden songs. Both stay on this phone. ---
+    fun setDisliked(track: Track, on: Boolean) = launch {
+        val song = BlockedSong(track.id, track.title, track.artist)
+        val wasLiked = on && favorites.value.any { it.id == track.id }
+        if (wasLiked) repo.bulkRemoveFavorites(listOf(track.id))
+        store.update { it.setDisliked(song, on) }
+        if (on) messages.undoable("Disliked. It won't be suggested or played by itself.") {
+            launch {
+                store.update { it.setDisliked(song, false) }
+                if (wasLiked) repo.bulkAddFavorites(listOf(track))
+            }
+        } else messages.show("Dislike removed")
+    }
+
+    fun setHidden(track: Track, on: Boolean) = launch {
+        val song = BlockedSong(track.id, track.title, track.artist)
+        store.update { it.setHidden(song, on) }
+        if (on) messages.undoable("Song hidden. Find it again in Settings, Content.") { launch { store.update { it.setHidden(song, false) } } }
+        else messages.show("Song shown again")
     }
 
     // --- Playlists ---

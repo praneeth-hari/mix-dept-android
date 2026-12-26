@@ -25,6 +25,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
@@ -65,6 +67,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.Card
 import app.aeri.mobile.Track
 import app.aeri.mobile.data.PlaylistSummary
+import app.aeri.mobile.playback.PlayingFrom
 import app.aeri.mobile.state.Route
 import app.aeri.mobile.ui.LocalActions
 import app.aeri.mobile.ui.TrackMenuContext
@@ -87,6 +90,7 @@ import app.aeri.mobile.ui.components.RowSkeleton
 import app.aeri.mobile.ui.components.SheetAction
 import app.aeri.mobile.ui.components.TrackRow
 import app.aeri.mobile.ui.components.cardFallback
+import app.aeri.mobile.ui.components.formatLength
 import app.aeri.mobile.ui.components.pressable
 import app.aeri.mobile.ui.components.rememberReorderState
 import app.aeri.mobile.ui.components.reorderRow
@@ -182,7 +186,7 @@ fun LibraryScreen() {
 }
 
 @Composable
-private fun NoMatches(query: String) = MessageState(Icons.Rounded.SearchOff, "No matches", "Nothing here matches “${query.trim()}”.")
+internal fun NoMatches(query: String) = MessageState(Icons.Rounded.SearchOff, "No matches", "Nothing here matches “${query.trim()}”.")
 
 @Composable
 private fun PlaylistList(query: String, onCreate: () -> Unit) {
@@ -231,7 +235,7 @@ private fun CardList(cards: List<Card>, query: String, icon: ImageVector, emptyT
 
 /** The bar shown while several songs are selected. */
 @Composable
-private fun SelectionBar(selected: List<Track>, removeLabel: String?, onRemove: () -> Unit, onDone: () -> Unit) {
+internal fun SelectionBar(selected: List<Track>, removeLabel: String?, onRemove: () -> Unit, onDone: () -> Unit) {
     val actions = LocalActions.current
     val any = selected.isNotEmpty()
     Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -240,13 +244,14 @@ private fun SelectionBar(selected: List<Track>, removeLabel: String?, onRemove: 
         MixIconButton(Icons.AutoMirrored.Rounded.PlaylistPlay, "Play next", { actions.player.playNext(selected); onDone() }, enabled = any)
         MixIconButton(Icons.AutoMirrored.Rounded.QueueMusic, "Add to queue", { actions.player.addToQueue(selected); onDone() }, enabled = any)
         MixIconButton(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to playlist", { actions.showAddToPlaylist(selected); onDone() }, enabled = any)
+        if (removeLabel == null) MixIconButton(Icons.Rounded.Favorite, "Like selected songs", { actions.library.likeAll(selected); onDone() }, enabled = any)
         if (removeLabel != null) MixIconButton(Icons.Rounded.Delete, removeLabel, { onRemove(); onDone() }, enabled = any)
     }
 }
 
 @Composable
-private fun SortSheet(current: TrackSort, onPick: (TrackSort) -> Unit, onDismiss: () -> Unit) = MixSheet(onDismiss, "Sort by") { close ->
-    TrackSort.entries.forEach { s -> SheetAction(Icons.Rounded.Sort, s.label, { close { onPick(s) } }, active = s == current) }
+internal fun SortSheet(current: TrackSort, onPick: (TrackSort) -> Unit, onDismiss: () -> Unit, original: String = TrackSort.ADDED.label) = MixSheet(onDismiss, "Sort by") { close ->
+    TrackSort.entries.forEach { s -> SheetAction(Icons.Rounded.Sort, if (s == TrackSort.ADDED) original else s.label, { close { onPick(s) } }, active = s == current) }
 }
 
 /** A sortable, searchable, multi-selectable list of songs. */
@@ -296,7 +301,7 @@ private fun TrackCollection(
             )
         }
     }
-    if (sorting) SortSheet(sort, { sort = it }) { sorting = false }
+    if (sorting) SortSheet(sort, { sort = it }, { sorting = false })
 }
 
 @Composable
@@ -365,6 +370,25 @@ private fun ImportDialog(onDismiss: () -> Unit) {
     }
 }
 
+/** "101 songs • 6 hr 17 min" */
+internal fun listFacts(tracks: List<Track>): String {
+    val seconds = tracks.sumOf { it.durationSec ?: 0 }
+    return songCount(tracks.size) + if (seconds >= 30) " • ${formatLength(seconds)}" else ""
+}
+
+/** Starts a page's songs, or pauses and resumes them when they are the ones playing. */
+@Composable
+internal fun PlayPauseButton(from: PlayingFrom, onStart: () -> Unit, modifier: Modifier = Modifier) {
+    val player = LocalActions.current.player
+    val state by player.state.collectAsStateWithLifecycle()
+    val here = state.from?.id == from.id
+    val pause = here && state.isPlaying
+    PillButton(
+        if (pause) "Pause" else if (here) "Resume" else "Play", { if (here) player.togglePlay() else onStart() },
+        modifier, if (pause) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, PillStyle.ACCENT
+    )
+}
+
 @Composable
 fun PlaylistScreen(id: Long) {
     val actions = LocalActions.current
@@ -384,6 +408,7 @@ fun PlaylistScreen(id: Long) {
 
     val shown = remember(tracks, query, sort) { tracks.arranged(query, sort) }
     val reorder = rememberReorderState(shown) { it.id }
+    val from = PlayingFrom("playlist:$id", "playlist", name)
     // Positions only mean something when the whole playlist is shown in its own order.
     val canReorder = sort == TrackSort.ADDED && query.isBlank() && selected == null
 
@@ -405,16 +430,15 @@ fun PlaylistScreen(id: Long) {
                         Spacer(Modifier.width(16.dp))
                         Column {
                             Text(name, style = Mix.type.headlineSmall, color = Mix.colors.text, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-                            val minutes = tracks.sumOf { it.durationSec ?: 0 } / 60
-                            Text(songCount(tracks.size) + if (minutes > 0) " • $minutes min" else "", style = Mix.type.bodySmall, color = Mix.colors.secondary)
+                            Text(listFacts(tracks), style = Mix.type.bodySmall, color = Mix.colors.secondary)
                             playlist?.description?.takeIf { it.isNotBlank() }?.let {
                                 Text(it, style = Mix.type.bodySmall, color = Mix.colors.secondary, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
                             }
                         }
                     }
                     if (tracks.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PillButton("Play", { actions.player.playAll(shown) }, Modifier.weight(1f), Icons.Rounded.PlayArrow, PillStyle.ACCENT)
-                        PillButton("Shuffle", { actions.player.playAll(shown, shuffle = true) }, Modifier.weight(1f), Icons.Rounded.Shuffle)
+                        PlayPauseButton(from, { actions.player.playAll(shown, from = from) }, Modifier.weight(1f))
+                        PillButton("Shuffle", { actions.player.playAll(shown, shuffle = true, from = from) }, Modifier.weight(1f), Icons.Rounded.Shuffle)
                     }
                 }
             }
@@ -426,7 +450,7 @@ fun PlaylistScreen(id: Long) {
             itemsIndexed(reorder.items, key = { _, t -> t.id }) { i, t ->
                 TrackRow(
                     t,
-                    { if (ids == null) actions.player.play(t, shown) else selected = if (t.id in ids) ids - t.id else ids + t.id },
+                    { if (ids == null) actions.player.play(t, shown, from = from) else selected = if (t.id in ids) ids - t.id else ids + t.id },
                     modifier = Modifier.reorderRow(reorder, t.id),
                     selected = ids?.contains(t.id),
                     menuContext = TrackMenuContext("Remove from playlist") { library.removeFromPlaylist(id, listOf(t), tracks) },
@@ -456,7 +480,7 @@ fun PlaylistScreen(id: Long) {
         SheetAction(Icons.Rounded.ContentCopy, "Duplicate", { close { library.duplicatePlaylist(id, "$name (copy)") } })
         SheetAction(Icons.Rounded.Delete, "Delete playlist", { close { library.deletePlaylist(id); actions.nav.back() } }, danger = true)
     }
-    if (sorting) SortSheet(sort, { sort = it }) { sorting = false }
+    if (sorting) SortSheet(sort, { sort = it }, { sorting = false })
     if (editing) EditPlaylistDialog(name, playlist?.description.orEmpty(), playlist?.customArtUri, { editing = false }) { n, d, art ->
         library.updatePlaylist(id, n, d, art)
         editing = false

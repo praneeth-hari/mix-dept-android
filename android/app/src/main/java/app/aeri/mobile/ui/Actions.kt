@@ -27,12 +27,24 @@ class AppActions(
     val signIn: () -> Unit,
     val requestLocalMusic: () -> Unit,
     val closePlayer: () -> Unit,
-    val share: (String) -> Unit
+    val share: (String) -> Unit,
+    val copy: (String) -> Unit,
+    val showSongInfo: (Track) -> Unit
 ) {
     /** Opens a page, putting the full-screen player away first if it is covering the app. */
     fun open(route: Route) {
         closePlayer()
         nav.open(route)
+    }
+
+    fun dislike(track: Track, on: Boolean) {
+        library.setDisliked(track, on)
+        if (on) player.dropFromQueue(track)
+    }
+
+    fun hide(track: Track, on: Boolean) {
+        library.setHidden(track, on)
+        if (on) player.dropFromQueue(track)
     }
 
     fun openCard(card: Card) = open(Route.Browse(card.id, card.params))
@@ -44,5 +56,8 @@ class AppActions(
 
 /** An extra action the track menu offers when opened from a list the track can be removed from. */
 data class TrackMenuContext(val removeLabel: String, val onRemove: () -> Unit)
+
+/** Songs the listener hid from Home, suggestions and online lists. */
+val LocalHiddenSongs = staticCompositionLocalOf<Set<String>> { emptySet() }
 
 val LocalActions = staticCompositionLocalOf<AppActions> { error("AppActions not provided") }

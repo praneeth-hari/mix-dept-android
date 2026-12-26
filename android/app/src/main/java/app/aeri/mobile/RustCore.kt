@@ -296,6 +296,10 @@ object RustCore {
         streamUrlBlocking(videoId)
     }
 
+    /** The picture of a music video. Fails when the song has none. */
+    fun videoStreamBlocking(videoId: String): StreamInfo =
+        streams.get(videoId, if (preferredQuality == "low") "${StreamSource.VIDEO}-low" else StreamSource.VIDEO)
+
     suspend fun lyrics(track: Track): LyricsData = withContext(Dispatchers.IO) {
         val d = unwrap(
             nativeLyrics(

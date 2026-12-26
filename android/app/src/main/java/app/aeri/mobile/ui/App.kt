@@ -1,6 +1,8 @@
 package app.aeri.mobile.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -91,11 +93,13 @@ import app.aeri.mobile.state.Tab
 import app.aeri.mobile.ui.components.AddToPlaylistSheet
 import app.aeri.mobile.ui.components.LocalCompactRows
 import app.aeri.mobile.ui.components.LocalCurrentTrackId
+import app.aeri.mobile.ui.components.LocalMusicMoving
 import app.aeri.mobile.ui.components.TrackMenuSheet
 import app.aeri.mobile.ui.components.pressable
 import app.aeri.mobile.ui.player.MiniPlayer
 import app.aeri.mobile.ui.player.MiniPlayerHeight
 import app.aeri.mobile.ui.player.PlayerScreen
+import app.aeri.mobile.ui.player.SongInfoSheet
 import app.aeri.mobile.ui.screens.AiSheet
 import app.aeri.mobile.ui.screens.BrowseScreen
 import app.aeri.mobile.ui.screens.ExploreScreen
@@ -141,6 +145,7 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
         var adding by remember { mutableStateOf<List<Track>?>(null) }
         var recap by remember { mutableStateOf<Recap?>(null) }
         var asking by remember { mutableStateOf(false) }
+        var info by remember { mutableStateOf<Track?>(null) }
         var signingIn by rememberSaveable { mutableStateOf(false) }
         val localPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             library.scanLocal()
@@ -158,7 +163,13 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
                 closePlayer = { playerOpen = false },
                 share = { text ->
                     context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
-                }
+                },
+                copy = { text ->
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Link", text))
+                    // Newer Android versions confirm a copy themselves.
+                    if (Build.VERSION.SDK_INT < 33) (context.applicationContext as MixDeptApp).messages.show("Link copied")
+                },
+                showSongInfo = { info = it }
             )
         }
         AskForNotifications()
@@ -176,6 +187,8 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
         CompositionLocalProvider(
             LocalActions provides actions,
             LocalCurrentTrackId provides playing.track?.id,
+            LocalMusicMoving provides playing.isPlaying,
+            LocalHiddenSongs provides remember(settings.hiddenSongs) { settings.hiddenSongs.mapTo(HashSet()) { it.id } },
             LocalCompactRows provides settings.compactMode
         ) {
             val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -250,6 +263,7 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
 
             menu?.let { (track, extra) -> TrackMenuSheet(track, extra) { menu = null } }
             adding?.let { AddToPlaylistSheet(it) { adding = null } }
+            info?.let { SongInfoSheet(it, playing) { info = null } }
             if (asking) AiSheet { asking = false }
             if (signingIn) SignInScreen({ signingIn = false }) { cookie ->
                 signingIn = false

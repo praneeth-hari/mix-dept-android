@@ -27,9 +27,9 @@ class StreamSource(
         return info
     }
 
-    /** The most recently resolved stream of a track, whatever its quality. */
+    /** The most recently resolved sound of a track, whatever its quality. */
     fun latest(videoId: String): StreamInfo? =
-        synchronized(entries) { usable().lastOrNull { it.videoId == videoId }?.info }
+        synchronized(entries) { usable().lastOrNull { it.videoId == videoId && !it.quality.startsWith(VIDEO) }?.info }
 
     /** Drops every quality of a track. */
     fun forget(videoId: String) {
@@ -58,7 +58,9 @@ class StreamSource(
     private fun usable() =
         entries.filter { now() - it.savedAtMs < lifetimeMs && it.info.session > rejectedSession }
 
-    private companion object {
-        const val JUST_ISSUED_MS = 60_000L
+    companion object {
+        /** The qualities "video" and "video-low" are the picture of a music video, without sound. */
+        const val VIDEO = "video"
+        private const val JUST_ISSUED_MS = 60_000L
     }
 }

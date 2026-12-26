@@ -1,5 +1,6 @@
 package app.aeri.mobile.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,19 +25,22 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PersonAdd
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radio
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,19 +52,22 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.ArtistRef
 import app.aeri.mobile.BrowseData
+import app.aeri.mobile.Track
+import app.aeri.mobile.playback.PlayingFrom
 import app.aeri.mobile.state.Loadable
 import app.aeri.mobile.state.Route
 import app.aeri.mobile.state.dataOrNull
 import app.aeri.mobile.ui.LocalActions
+import app.aeri.mobile.ui.LocalHiddenSongs
 import app.aeri.mobile.ui.components.Artwork
 import app.aeri.mobile.ui.components.ErrorState
 import app.aeri.mobile.ui.components.MessageState
 import app.aeri.mobile.ui.components.MixIconButton
 import app.aeri.mobile.ui.components.MixSheet
+import app.aeri.mobile.ui.components.MixTextField
 import app.aeri.mobile.ui.components.PageHeader
 import app.aeri.mobile.ui.components.PagePadding
 import app.aeri.mobile.ui.components.PillButton
-import app.aeri.mobile.ui.components.PillStyle
 import app.aeri.mobile.ui.components.RowSkeleton
 import app.aeri.mobile.ui.components.SectionHeader
 import app.aeri.mobile.ui.components.SheetAction
@@ -87,16 +94,27 @@ fun BrowseScreen(route: Route.Browse) {
     val actions = LocalActions.current
     val page = remember(route) { actions.catalog.page(route) }
     val state by page.collectAsStateWithLifecycle()
-    val data = state.dataOrNull
+    val loaded = state.dataOrNull
+    val hiddenSongs = LocalHiddenSongs.current
+    val data = remember(loaded, hiddenSongs) { loaded?.let { d -> d.copy(tracks = d.tracks.filterNot { it.id in hiddenSongs }) } }
     val isArtist = route.id.startsWith("UC")
     val hasArt = !data?.thumbUrl.isNullOrBlank()
     var menu by remember { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var sort by rememberSaveable { mutableStateOf(TrackSort.ADDED) }
+    var sorting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<Set<String>?>(null) }
+    val shown = remember(data, query, sort) { data?.tracks.orEmpty().arranged(query, sort) }
+    BackHandler(selected != null) { selected = null }
 
     Box(Modifier.fillMaxSize()) {
         if (hasArt) ArtworkBackdrop(rememberArtworkMood(data?.thumbUrl), strength = 0.55f, alive = false)
         Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) {
             // The large title below names the page, so the bar only repeats it on plain pages.
-            PageHeader(if (hasArt) "" else titleFor(route, data), actions.nav::back) {
+            val ids = selected
+            if (ids != null) SelectionBar(shown.filter { it.id in ids }, null, {}) { selected = null }
+            else PageHeader(if (hasArt) "" else titleFor(route, data), actions.nav::back) {
                 if (hasArt) MixIconButton(Icons.Rounded.MoreVert, "More options", { menu = true })
             }
             when (val s = state) {
@@ -106,11 +124,22 @@ fun BrowseScreen(route: Route.Browse) {
                     MessageState(Icons.Rounded.SearchOff, "Nothing to show", "YouTube Music returned an empty page.", action = "Try again") {
                         actions.catalog.reloadPage(route)
                     }
-                } else BrowseContent(route, s.data, isArtist, hasArt)
+                } else {
+                    if (searching) MixTextField(query, { query = it }, "Find in this list", Modifier.padding(horizontal = PagePadding).padding(bottom = 4.dp))
+                    BrowseContent(route, data ?: s.data, shown, isArtist, hasArt, query, sort, selected, { selected = it }) {
+                        Row(Modifier.fillMaxWidth().padding(start = PagePadding, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(listFacts(shown), style = Mix.type.bodySmall, color = Mix.colors.secondary, modifier = Modifier.weight(1f))
+                            MixIconButton(Icons.Rounded.Search, "Find in this list", { searching = !searching; if (!searching) query = "" }, active = searching)
+                            MixIconButton(Icons.Rounded.Sort, "Sort: ${if (sort == TrackSort.ADDED) "Original order" else sort.label}", { sorting = true }, active = sort != TrackSort.ADDED)
+                            MixIconButton(Icons.Rounded.Checklist, "Select songs", { selected = emptySet() })
+                        }
+                    }
+                }
             }
         }
     }
 
+    if (sorting) SortSheet(sort, { sort = it }, { sorting = false }, original = "Original order")
     if (menu && data != null) MixSheet({ menu = false }) { close ->
         if (data.tracks.isNotEmpty() && !isArtist) {
             SheetAction(Icons.AutoMirrored.Rounded.PlaylistPlay, "Play next", { close { actions.player.playNext(data.tracks) } })
@@ -128,20 +157,36 @@ fun BrowseScreen(route: Route.Browse) {
 }
 
 @Composable
-private fun BrowseContent(route: Route.Browse, data: BrowseData, isArtist: Boolean, hasArt: Boolean) {
+private fun BrowseContent(
+    route: Route.Browse,
+    data: BrowseData,
+    shown: List<Track>,
+    isArtist: Boolean,
+    hasArt: Boolean,
+    query: String,
+    sort: TrackSort,
+    selected: Set<String>?,
+    onSelect: (Set<String>) -> Unit,
+    listTools: @Composable () -> Unit
+) {
     val actions = LocalActions.current
+    val from = PlayingFrom(route.id, if (isArtist) "artist" else if (route.id.startsWith("MPREb_")) "album" else "playlist", titleFor(route, data))
     val isAlbum = route.id.startsWith("MPREb_")
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(LocalBottomSpace.current)) {
-        if (hasArt) item(key = "hero") { Hero(route, data, isArtist) }
+        if (hasArt) item(key = "hero") { Hero(route, data, shown, from, isArtist) }
         if (data.tracks.isNotEmpty()) {
             if (isArtist) item(key = "top-title") {
                 SectionHeader("Popular", action = data.tracksMore?.let { "All songs" }) { data.tracksMore?.let(actions::openTarget) }
             }
-            itemsIndexed(data.tracks, key = { i, t -> "$i-${t.id}" }) { i, t ->
+            else if (selected == null) item(key = "tools") { listTools() }
+            if (shown.isEmpty()) item(key = "no-matches") { NoMatches(query) }
+            itemsIndexed(shown, key = { i, t -> "$i-${t.id}" }) { i, t ->
                 TrackRow(
                     t,
-                    { actions.player.play(t, data.tracks) },
-                    number = if (isAlbum) i + 1 else null,
+                    { if (selected == null) actions.player.play(t, shown, from = from) else onSelect(if (t.id in selected) selected - t.id else selected + t.id) },
+                    // A track number is only right in the album's own order.
+                    number = if (isAlbum && sort == TrackSort.ADDED && query.isBlank()) i + 1 else null,
+                    selected = selected?.contains(t.id),
                     detail = if (isArtist) t.album ?: t.artist else null
                 )
             }
@@ -155,7 +200,7 @@ private fun BrowseContent(route: Route.Browse, data: BrowseData, isArtist: Boole
 }
 
 @Composable
-private fun Hero(route: Route.Browse, data: BrowseData, isArtist: Boolean) {
+private fun Hero(route: Route.Browse, data: BrowseData, shown: List<Track>, from: PlayingFrom, isArtist: Boolean) {
     val actions = LocalActions.current
     val albums by actions.library.albums.collectAsStateWithLifecycle()
     val artists by actions.library.artists.collectAsStateWithLifecycle()
@@ -175,9 +220,9 @@ private fun Hero(route: Route.Browse, data: BrowseData, isArtist: Boolean) {
         val facts = listOf(data.meta.takeIf { it != data.subtitle }.orEmpty(), data.detail).filter { it.isNotBlank() }.joinToString(" • ")
         if (facts.isNotBlank()) Text(facts, style = Mix.type.bodySmall, color = Mix.colors.secondary, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(18.dp))
-        if (data.tracks.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            PillButton("Play", { actions.player.playAll(data.tracks) }, Modifier.weight(1f), Icons.Rounded.PlayArrow, PillStyle.ACCENT)
-            PillButton("Shuffle", { actions.player.playAll(data.tracks, shuffle = true) }, Modifier.weight(1f), Icons.Rounded.Shuffle)
+        if (shown.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            PlayPauseButton(from, { actions.player.playAll(shown, from = from) }, Modifier.weight(1f))
+            PillButton("Shuffle", { actions.player.playAll(shown, shuffle = true, from = from) }, Modifier.weight(1f), Icons.Rounded.Shuffle)
         }
         Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (isArtist) {
@@ -200,7 +245,7 @@ private fun Hero(route: Route.Browse, data: BrowseData, isArtist: Boolean) {
             val radio = data.radioPlaylistId
             if (radio != null || data.tracks.isNotEmpty()) PillButton(
                 "Radio",
-                { if (radio != null) actions.player.startRadio(null, radio) else actions.player.startRadio(data.tracks.first()) },
+                { if (radio != null) actions.player.startRadio(null, radio, data.title) else actions.player.startRadio(data.tracks.first()) },
                 Modifier.weight(1f),
                 Icons.Rounded.Radio
             )

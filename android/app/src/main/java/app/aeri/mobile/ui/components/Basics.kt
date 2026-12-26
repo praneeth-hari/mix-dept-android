@@ -233,7 +233,9 @@ fun MixIconButton(
     modifier: Modifier = Modifier,
     active: Boolean = false,
     enabled: Boolean = true,
-    size: Dp = 24.dp
+    size: Dp = 24.dp,
+    /** For buttons on top of a picture, where the theme's colors can't be read. */
+    tint: Color? = null
 ) {
     val colors = Mix.colors
     IconButton(onClick, modifier.size(48.dp), enabled = enabled) {
@@ -241,6 +243,7 @@ fun MixIconButton(
             icon,
             description,
             tint = when {
+                tint != null -> tint
                 active -> colors.accent
                 enabled -> colors.text
                 else -> colors.text.copy(alpha = 0.3f)

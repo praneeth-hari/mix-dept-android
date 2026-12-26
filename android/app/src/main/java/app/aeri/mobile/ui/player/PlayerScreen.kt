@@ -44,6 +44,8 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.ThumbDown
+import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -54,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,20 +114,26 @@ fun PlayerScreen(
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val immersive = settings.playerLayout == PlayerLayout.IMMERSIVE
     var lyricsOnly by remember { mutableStateOf(false) }
-    LaunchedEffect(pager.currentPage) { if (pager.currentPage != 1) lyricsOnly = false }
-    BackHandler(lyricsOnly) { lyricsOnly = false }
+    var pictureOnly by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(pager.currentPage, state.isVideo) {
+        if (pager.currentPage != 1) lyricsOnly = false
+        if (pager.currentPage != 0 || !state.isVideo) pictureOnly = false
+    }
+    val alone = lyricsOnly || pictureOnly
+    BackHandler(alone) { lyricsOnly = false; pictureOnly = false }
+    LaunchedEffect(track.id, track.title, fullyOpen) { if (fullyOpen) actions.player.findVideo(track) }
 
     Box(Modifier.fillMaxSize().background(Mix.colors.background)) {
         if (settings.artworkBackdrop) {
             ArtworkBackdrop(mood, if (immersive) 0.95f else 0.75f, alive = fullyOpen && settings.animatedBackdrop && state.isPlaying)
         }
         Column(Modifier.fillMaxSize().systemBarsPadding().displayCutoutPadding()) {
-            AnimatedVisibility(!lyricsOnly) {
+            AnimatedVisibility(!alone) {
                 Row(dragHandle.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     MixIconButton(Icons.Rounded.KeyboardArrowDown, "Close player", onClose, size = 30.dp)
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         // On the Song page the title is already large below the cover.
-                        if (pager.currentPage != 0) {
+                        if (pager.currentPage == 0) VideoSwitch(state) else {
                             Text(track.title, style = Mix.type.titleSmall, color = Mix.colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(track.artist, style = Mix.type.bodySmall, color = Mix.colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -133,9 +142,9 @@ fun PlayerScreen(
                 }
             }
             val pages: @Composable (Modifier) -> Unit = { modifier ->
-                HorizontalPager(pager, modifier, beyondViewportPageCount = 0) { page ->
+                HorizontalPager(pager, modifier, beyondViewportPageCount = 0, userScrollEnabled = !pictureOnly) { page ->
                     when (page) {
-                        0 -> SongPage(state, dragHandle, immersive, showTitle = !landscape)
+                        0 -> SongPage(state, dragHandle, immersive, showTitle = !landscape && !pictureOnly, pictureOnly) { pictureOnly = !pictureOnly }
                         1 -> LyricsPage(track, settings, lyricsOnly) { lyricsOnly = !lyricsOnly }
                         2 -> UpNextPage(state, settings)
                         else -> RelatedPage(track)
@@ -143,21 +152,21 @@ fun PlayerScreen(
                 }
             }
             val controls: @Composable () -> Unit = {
-                SeekBar()
+                SeekBar(state)
                 Transport(state, settings.hapticFeedback)
                 Extras(settings)
             }
             if (landscape) Row(Modifier.weight(1f).fillMaxWidth()) {
                 pages(Modifier.weight(1f).fillMaxHeight())
-                if (!lyricsOnly) Column(Modifier.weight(1f).fillMaxHeight().padding(end = 16.dp), verticalArrangement = Arrangement.Center) {
+                if (!alone) Column(Modifier.weight(1f).fillMaxHeight().padding(end = 16.dp), verticalArrangement = Arrangement.Center) {
                     TitleBlock(state)
                     controls()
                     PageTabs(pager.currentPage) { scope.launch { pager.animateScrollToPage(it) } }
                 }
             } else {
-                PageTabsVisible(!lyricsOnly) { PageTabs(pager.currentPage) { scope.launch { pager.animateScrollToPage(it) } } }
+                PageTabsVisible(!alone) { PageTabs(pager.currentPage) { scope.launch { pager.animateScrollToPage(it) } } }
                 pages(Modifier.weight(1f).fillMaxWidth())
-                AnimatedVisibility(!lyricsOnly) { Column(Modifier.padding(bottom = 8.dp)) { controls() } }
+                AnimatedVisibility(!alone) { Column(Modifier.padding(bottom = 8.dp)) { controls() } }
             }
         }
     }
@@ -186,7 +195,7 @@ private fun PageTabs(current: Int, onSelect: (Int) -> Unit) {
 }
 
 @Composable
-private fun SongPage(state: PlayerState, dragHandle: Modifier, immersive: Boolean, showTitle: Boolean) {
+private fun SongPage(state: PlayerState, dragHandle: Modifier, immersive: Boolean, showTitle: Boolean, pictureOnly: Boolean, onTogglePictureOnly: () -> Unit) {
     val track = state.track ?: return
     // The cover settles back a little when paused.
     val scale by animateFloatAsState(if (state.isPlaying || Mix.reducedMotion) 1f else 0.94f, tween(320), label = "cover")
@@ -194,7 +203,8 @@ private fun SongPage(state: PlayerState, dragHandle: Modifier, immersive: Boolea
         BoxWithConstraints(dragHandle.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val margin = if (immersive) 0.dp else 28.dp
             val side = minOf(maxWidth - margin * 2, maxHeight - 16.dp)
-            AnimatedContent(
+            if (state.isVideo) VideoPicture(state, pictureOnly, onTogglePictureOnly)
+            else AnimatedContent(
                 track.thumbUrl,
                 transitionSpec = { fadeIn(tween(Motion.STANDARD)) togetherWith fadeOut(tween(Motion.STANDARD)) },
                 label = "cover"
@@ -223,6 +233,8 @@ private fun TitleBlock(state: PlayerState) {
             val artists = track.artists.ifEmpty { listOf(ArtistRef(track.artist)).filter { it.name.isNotBlank() } }
             if (artists.isNotEmpty()) ArtistLinks(artists, Modifier.graphicsLayer { translationX = -4.dp.toPx() })
         }
+        val disliked = actions.library.settings.collectAsStateWithLifecycle().value?.dislikedSongs.orEmpty().any { it.id == track.id }
+        MixIconButton(if (disliked) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (disliked) "Remove dislike" else "Dislike", { actions.dislike(track, !disliked) }, active = disliked, size = 22.dp)
         MixIconButton(
             if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
             if (liked) "Remove from Liked" else "Add to Liked",
@@ -234,8 +246,9 @@ private fun TitleBlock(state: PlayerState) {
 }
 
 @Composable
-private fun SeekBar() {
-    val player = LocalActions.current.player
+private fun SeekBar(state: PlayerState) {
+    val actions = LocalActions.current
+    val player = actions.player
     val progress by player.progress.collectAsStateWithLifecycle()
     val loop by PlaybackControls.abLoop.collectAsStateWithLifecycle()
     var dragging by remember { mutableStateOf<Float?>(null) }
@@ -256,12 +269,22 @@ private fun SeekBar() {
             },
             enabled = duration > 0
         )
-        Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(formatTime(shownSeconds), style = Mix.type.labelMedium, color = colors.secondary)
-            Text(
-                loop?.let { l -> "Loop ${formatTime((l.startMs / 1000).toInt())} – ${l.endMs?.let { formatTime((it / 1000).toInt()) } ?: "…"}" }.orEmpty(),
-                style = Mix.type.labelMedium, color = colors.accent, textAlign = TextAlign.Center, modifier = Modifier.weight(1f)
-            )
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                val sound = state.sound
+                val l = loop
+                if (l != null) Text(
+                    "Loop ${formatTime((l.startMs / 1000).toInt())} – ${l.endMs?.let { formatTime((it / 1000).toInt()) } ?: "…"}",
+                    style = Mix.type.labelMedium, color = colors.accent, textAlign = TextAlign.Center
+                ) else if (sound != null) Text(
+                    sound.label,
+                    style = Mix.type.labelMedium, color = colors.secondary,
+                    modifier = Modifier.semantics { contentDescription = "Sound quality ${sound.label}. Song info" }
+                        .pressable({ state.track?.let(actions.showSongInfo) }, shape = Radius.pill)
+                        .background(colors.text.copy(alpha = 0.08f)).padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
             Text(formatTime((duration / 1000).toInt()), style = Mix.type.labelMedium, color = colors.secondary)
         }
     }

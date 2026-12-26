@@ -45,13 +45,16 @@ import app.aeri.mobile.data.isUnnamed
 import app.aeri.mobile.data.namedFrom
 import app.aeri.mobile.domain.FinishedPlay
 import app.aeri.mobile.domain.PlayTracker
+import app.aeri.mobile.playback.MusicVideoSourceFactory
 import app.aeri.mobile.playback.PlaybackControls
 import app.aeri.mobile.playback.PlaybackRules
-import app.aeri.mobile.playback.isAutoplay
 import app.aeri.mobile.playback.localUri
 import app.aeri.mobile.playback.playableUri
+import app.aeri.mobile.playback.streamId
 import app.aeri.mobile.playback.toMediaItem
 import app.aeri.mobile.playback.toTrack
+import app.aeri.mobile.playback.videoId
+import app.aeri.mobile.playback.withTrack
 import app.aeri.mobile.system.AeriWidgetProvider
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -96,6 +99,7 @@ class PlaybackService : MediaLibraryService() {
     companion object {
         const val SCHEME = "aeri"
         const val HOST = "track"
+        private const val VIDEO_HOST = "video"
         const val ACTION_TOGGLE = "app.aeri.mobile.ACTION_TOGGLE"
         const val ACTION_NEXT = "app.aeri.mobile.ACTION_NEXT"
         const val ACTION_PREV = "app.aeri.mobile.ACTION_PREV"
@@ -105,6 +109,7 @@ class PlaybackService : MediaLibraryService() {
         private const val NODE_RECENT = "aeri_recent"
 
         fun trackUri(videoId: String): Uri = Uri.parse("$SCHEME://$HOST/$videoId")
+        fun videoUri(videoId: String): Uri = Uri.parse("$SCHEME://$VIDEO_HOST/$videoId")
     }
 
     override fun onCreate() {
@@ -122,7 +127,7 @@ class PlaybackService : MediaLibraryService() {
 
         val resolvingFactory = ResolvingDataSource.Factory(httpDataSourceFactory) { dataSpec: DataSpec ->
             val uri = dataSpec.uri
-            if (uri.scheme == SCHEME && uri.host == HOST) {
+            if (uri.scheme == SCHEME && (uri.host == HOST || uri.host == VIDEO_HOST)) {
                 if (!NetworkPolicy.isRemoteStreamingAllowed(currentSettings.wifiOnlyStreaming, currentNetwork)) {
                     throw WifiOnlyBlockedException(
                         if (currentSettings.wifiOnlyStreaming && !currentNetwork.isWifi) {
@@ -140,7 +145,8 @@ class PlaybackService : MediaLibraryService() {
                     else -> "auto"
                 }
                 val stream = try {
-                    RustCore.streamUrlBlocking(videoId, quality)
+                    if (uri.host == VIDEO_HOST) RustCore.videoStreamBlocking(videoId)
+                    else RustCore.streamUrlBlocking(videoId, quality)
                 } catch (e: Exception) {
                     throw IOException("Failed to resolve stream for $videoId: ${e.message}", e)
                 }
@@ -185,7 +191,13 @@ class PlaybackService : MediaLibraryService() {
         }
 
         val player = ExoPlayer.Builder(this, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(hybridDataSourceFactory).setLoadErrorHandlingPolicy(loadErrorPolicy))
+            .setMediaSourceFactory(
+                MusicVideoSourceFactory(
+                    DefaultMediaSourceFactory(hybridDataSourceFactory).setLoadErrorHandlingPolicy(loadErrorPolicy),
+                    // Pictures would push every song out of the cache, so they are not kept.
+                    DefaultMediaSourceFactory(resolvingFactory).setLoadErrorHandlingPolicy(loadErrorPolicy)
+                )
+            )
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -196,6 +208,8 @@ class PlaybackService : MediaLibraryService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        // Only a visible player screen asks for the picture, so nothing is loaded for it in the background.
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
 
         serviceScope.launch {
             application.mixDept.settings.settings.collect { s ->
@@ -314,7 +328,7 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 val currentItem = player.currentMediaItem ?: return
-                val videoId = currentItem.mediaId
+                val videoId = currentItem.streamId
                 val cached = if (videoId.isNotEmpty()) RustCore.getCachedStream(videoId) else null
                 val alreadyHls = currentItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8
                 val httpError = findHttpError(error)
@@ -326,7 +340,7 @@ class PlaybackService : MediaLibraryService() {
                 val attempt = if (refused) refusals.next(videoId, player.currentPosition) else retryAttempt
 
                 val action = PlaybackPolicy.classifyPlaybackError(
-                    isHlsCached = cached?.isHls == true,
+                    isHlsCached = cached?.isHls == true && currentItem.videoId == null,
                     alreadyHls = alreadyHls,
                     httpStatusCode = httpStatus,
                     isNetworkIo = isNetworkIo,
@@ -358,6 +372,7 @@ class PlaybackService : MediaLibraryService() {
                     PlaybackFailureAction.FATAL -> {
                         if (refused) refusals.reset()
                         if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
+                        if (currentItem.videoId != null) backToSong(player, currentItem)
                     }
                 }
             }
@@ -375,9 +390,20 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
+    /** A broken video must not stop the music. */
+    private fun backToSong(player: Player, item: MediaItem) {
+        val track = item.toTrack() ?: return
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val index = player.currentMediaItemIndex
+        player.replaceMediaItem(index, item.withTrack(track, videoId = null))
+        player.seekTo(index, position)
+        player.prepare()
+        application.mixDept.messages.show("The video stopped working, so the song plays without it.")
+    }
+
     // --- Sound ---
     private fun applySound(player: Player) {
-        val loudness = player.currentMediaItem?.mediaId?.let { RustCore.getCachedStream(it)?.loudnessDb }
+        val loudness = player.currentMediaItem?.streamId?.let { RustCore.getCachedStream(it)?.loudnessDb }
         val next = SoundMapper.toConfig(currentSettings, trackPreference, loudness)
         if (sound.config != next) sound.config = next
         val speed = trackPreference?.speed ?: currentSettings.playbackSpeed
@@ -492,12 +518,12 @@ class PlaybackService : MediaLibraryService() {
             val item = player.currentMediaItem?.takeIf { it.mediaId == seed.id } ?: return@launch
             val named = seed.namedFrom(similar)
             if (named != seed) {
-                val details = named.toMediaItem(item.isAutoplay).mediaMetadata
+                val details = item.withTrack(named).mediaMetadata
                 player.replaceMediaItem(player.currentMediaItemIndex, item.buildUpon().setMediaMetadata(details).build())
             }
             if (!runsOut) return@launch
             val queued = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet()
-            player.addMediaItems(similar.filter { it.id !in queued }.map { it.toMediaItem(autoplay = true) })
+            player.addMediaItems(similar.filter { it.id !in queued && !currentSettings.isBlocked(it.id) }.map { it.toMediaItem(autoplay = true) })
         }
     }
 
@@ -565,7 +591,7 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             val resolved = mediaItems.map { item ->
                 if (item.localConfiguration != null) item
-                else item.buildUpon().setUri(playableUri(item.mediaId, item.localUri)).build()
+                else item.buildUpon().setUri(playableUri(item.mediaId, item.localUri, item.videoId)).build()
             }.toMutableList()
             return Futures.immediateFuture(resolved)
         }
