@@ -38,6 +38,19 @@ const val SHARED_TRACK_TITLE = "Shared Track"
 
 private val TrackEntity.isUnnamed get() = title == SHARED_TRACK_TITLE && artist.isBlank()
 
+/** These details, with whatever is missing taken from the saved copy. An unnamed shared track adds nothing to it. */
+private fun TrackEntity.filledFrom(old: TrackEntity?): TrackEntity = when {
+    old == null -> this
+    isUnnamed -> old
+    else -> copy(
+        artist = artist.ifBlank { old.artist },
+        // Versions up to 0.1.2 saved a missing album as the word "null".
+        album = album ?: old.album.takeUnless { it == "null" },
+        durationSec = durationSec ?: old.durationSec,
+        thumbUrl = thumbUrl.ifBlank { old.thumbUrl }
+    )
+}
+
 @Entity(
     tableName = "favorites",
     foreignKeys = [
@@ -192,18 +205,21 @@ interface LibraryDao {
     @Upsert
     suspend fun writeTracks(tracks: List<TrackEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertMissingTracks(tracks: List<TrackEntity>)
+    @Query("SELECT * FROM tracks WHERE id IN (:trackIds)")
+    suspend fun findTracks(trackIds: List<String>): List<TrackEntity>
 
     @Query("SELECT * FROM tracks WHERE id = :trackId")
     suspend fun findTrack(trackId: String): TrackEntity?
 
-    /** Saves details for each track, except that an unnamed shared track never replaces a saved one. */
+    /** Saves each track without losing details that are already saved. */
     @Transaction
     suspend fun upsertTracks(tracks: List<TrackEntity>) {
-        val (unnamed, named) = tracks.partition { it.isUnnamed }
-        writeTracks(named)
-        insertMissingTracks(unnamed)
+        // In parts, because older Android versions allow only 999 values in one query.
+        for (part in tracks.chunked(500)) {
+            val merged = findTracks(part.map { it.id }.distinct()).associateByTo(LinkedHashMap()) { it.id }
+            for (track in part) merged[track.id] = track.filledFrom(merged[track.id])
+            writeTracks(merged.values.toList())
+        }
     }
 
     suspend fun upsertTrack(track: TrackEntity) = upsertTracks(listOf(track))

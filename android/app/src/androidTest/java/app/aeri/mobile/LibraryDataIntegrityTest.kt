@@ -210,6 +210,54 @@ class LibraryDataIntegrityTest {
         assertEquals(listOf(track("a")), dao.getAllTracksOnce())
     }
 
+    /** YouTube often leaves out the album, length or cover, and the player's own queue has no lengths. */
+    @Test
+    fun missingDetailsNeverClearSavedOnes() = runBlocking {
+        val saved = TrackEntity("a", "Title", "Artist", "Album", 200, "thumb", updatedAtMs = 1L)
+        val bare = TrackEntity("a", "New title", "", updatedAtMs = 2L)
+        val merged = saved.copy(title = "New title", updatedAtMs = 2L)
+        val writes = listOf<suspend () -> Unit>(
+            { dao.saveQueueSnapshot(listOf(bare), 0, 0L) },
+            { dao.recordPlay(bare, 9_000L) },
+            { dao.toggleFavorite(bare) },
+            { dao.addTracksToPlaylist(newPlaylist(), listOf(bare)) }
+        )
+        for (write in writes) {
+            dao.upsertTrack(saved)
+            write()
+            assertEquals(listOf(merged), dao.getAllTracksOnce())
+        }
+
+        val full = TrackEntity("a", "Title", "Other artist", "Other album", 300, "other", updatedAtMs = 3L)
+        dao.upsertTrack(full)
+        assertEquals(listOf(full), dao.getAllTracksOnce())
+    }
+
+    @Test
+    fun aSongListedTwiceKeepsTheDetailsOfBoth() = runBlocking {
+        val full = TrackEntity("a", "Title", "Artist", "Album", updatedAtMs = 1L)
+        val other = TrackEntity("a", "Title", "Artist", durationSec = 200, updatedAtMs = 1L)
+        dao.saveQueueSnapshot(listOf(full, other), 0, 0L)
+        assertEquals(listOf(full.copy(durationSec = 200)), dao.getAllTracksOnce())
+        assertEquals(2, dao.getSavedQueue().size)
+    }
+
+    @Test
+    fun albumSavedAsTheWordNullIsNotKept() = runBlocking {
+        db.openHelper.writableDatabase.execSQL("INSERT INTO tracks (id, title, artist, album, thumb_url, updated_at_ms) VALUES ('a', 'Title a', 'Artist', 'null', '', 1)")
+        dao.upsertTrack(track("a"))
+        assertEquals(listOf(track("a")), dao.getAllTracksOnce())
+    }
+
+    /** More songs than one SQLite query can look up. */
+    @Test
+    fun veryLongQueuesAreSaved() = runBlocking {
+        val queue = (1..2_500).map { track("t$it").copy(album = "Album") }
+        dao.saveQueueSnapshot(queue, 0, 0L)
+        dao.saveQueueSnapshot(queue.map { it.copy(album = null) }, 0, 0L)
+        assertEquals(queue, dao.getSavedQueue().map { it.track })
+    }
+
     @Test
     fun deliberateDeletionsStillWork() = runBlocking {
         val kept = newPlaylist("a", "b")
