@@ -114,7 +114,7 @@ class MediaRelay(private val address: InetAddress, private val source: DataSourc
 
     private fun serve(socket: Socket, song: Song, range: ByteRange?, withBody: Boolean) {
         val first = range?.first ?: 0L
-        val data = source.createDataSource()
+        var data = source.createDataSource()
         try {
             val rest = try {
                 data.open(DataSpec.Builder().setUri(song.uri).setPosition(first).build())
@@ -126,6 +126,7 @@ class MediaRelay(private val address: InetAddress, private val source: DataSourc
             val head = buildString {
                 append(if (range != null && known) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
                 append("Content-Type: ${song.contentType}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n")
+                append("transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: ${Dlna.features(song.contentType)}\r\n")
                 if (known) append("Content-Length: $count\r\n")
                 if (range != null && known) append("Content-Range: bytes $first-${first + count - 1}/${first + rest}\r\n")
                 append("\r\n")
@@ -135,16 +136,51 @@ class MediaRelay(private val address: InetAddress, private val source: DataSourc
             if (!withBody) return
             val buffer = ByteArray(32 * 1024)
             var left = count
+            var troubles = 0
             while (left > 0) {
-                val n = data.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
-                if (n == C.RESULT_END_OF_INPUT) break
-                out.write(buffer, 0, n)
-                left -= n
+                val n = try {
+                    data.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                } catch (_: IOException) {
+                    C.RESULT_END_OF_INPUT
+                }
+                if (n != C.RESULT_END_OF_INPUT) {
+                    troubles = 0
+                    out.write(buffer, 0, n)
+                    left -= n
+                    continue
+                }
+                // Without a length this is simply the end.
+                if (!known) break
+                // The TV should not notice when the phone's own connection drops for a moment.
+                runCatching { data.close() }
+                do {
+                    if (++troubles > MAX_TROUBLES || server.isClosed) throw IOException("The song broke off")
+                    pause()
+                    data = source.createDataSource()
+                } while (!opens(data, song, first + count - left))
             }
             out.flush()
         } finally {
             runCatching { data.close() }
         }
+    }
+
+    private fun opens(data: DataSource, song: Song, position: Long): Boolean = try {
+        data.open(DataSpec.Builder().setUri(song.uri).setPosition(position).build())
+        true
+    } catch (_: IOException) {
+        runCatching { data.close() }
+        false
+    }
+
+    private fun pause() = try {
+        Thread.sleep(500)
+    } catch (_: InterruptedException) {
+        throw IOException("Closed")
+    }
+
+    private companion object {
+        const val MAX_TROUBLES = 5
     }
 
     private fun fail(socket: Socket, status: String) =

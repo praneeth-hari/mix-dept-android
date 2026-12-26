@@ -45,7 +45,10 @@ import app.aeri.mobile.cast.CastPlayer
 import app.aeri.mobile.cast.CastSource
 import app.aeri.mobile.cast.CastStatus
 import app.aeri.mobile.cast.Casting
+import app.aeri.mobile.cast.Dlna
+import app.aeri.mobile.cast.DlnaConnection
 import app.aeri.mobile.cast.MediaRelay
+import app.aeri.mobile.cast.TvConnection
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.LibraryRepository
 import app.aeri.mobile.data.TrackPreferenceEntity
@@ -84,6 +87,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 import app.aeri.mobile.playback.StreamDns
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
@@ -158,7 +162,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 val videoId = uri.lastPathSegment
                     ?: throw IOException("Missing videoId in URI: $uri")
-                val quality = when (currentSettings.audioQuality) {
+                val quality = if (uri.wantsAac) "standard" else when (currentSettings.audioQuality) {
                     app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
                     app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
                     else -> "auto"
@@ -190,8 +194,8 @@ class PlaybackService : MediaLibraryService() {
             .setUpstreamDataSourceFactory(resolvingFactory)
             // Each quality is a different file, so bytes of one must never continue another.
             .setCacheKeyFactory { spec ->
-                val quality = currentSettings.audioQuality
-                spec.uri.toString() + if (quality == app.aeri.mobile.data.AudioQuality.LOW_DATA || quality == app.aeri.mobile.data.AudioQuality.STANDARD) "#${quality.name}" else ""
+                val quality = if (spec.uri.wantsAac) app.aeri.mobile.data.AudioQuality.STANDARD else currentSettings.audioQuality
+                spec.uri.buildUpon().clearQuery().build().toString() + if (quality == app.aeri.mobile.data.AudioQuality.LOW_DATA || quality == app.aeri.mobile.data.AudioQuality.STANDARD) "#${quality.name}" else ""
             }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
@@ -450,10 +454,18 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun castTo(device: CastDevice) {
         castOff()
         Casting.status.value = CastStatus.Connecting(device)
-        // Outlives this service, so that it can still say goodbye to the TV.
-        val connection = CastConnection(device, application.mixDept.appScope) { event -> serviceScope.launch { onCastEvent(device, event) } }
+        var connection = connectionTo(device, device)
         val relay = try {
-            connection.open()
+            try {
+                connection.open()
+            } catch (e: IOException) {
+                // A typed address may as well belong to a TV without Chromecast.
+                if (device.description != null) throw e
+                connection.close()
+                val port = if (device.port == CastDevice.DEFAULT_PORT) Dlna.SEARCH_PORT else device.port
+                connection = connectionTo(withContext(Dispatchers.IO) { Dlna.deviceAt(device.host, port) } ?: throw e, device)
+                connection.open()
+            }
             MediaRelay(connection.localAddress ?: throw IOException("Not connected"), soundSource)
         } catch (e: CancellationException) {
             connection.close()
@@ -470,7 +482,7 @@ class PlaybackService : MediaLibraryService() {
         crossfader.forget()
         val phone = deck.player
         val order = if (phone.shuffleModeEnabled) crossfader.playOrder(phone).toList() else (0 until phone.mediaItemCount).toList()
-        val tv = CastPlayer(this, connection, relay, ::castSource, { RustCore.invalidateStreamCache(it.mediaId) }, application.mixDept.messages::show)
+        val tv = CastPlayer(this, connection, relay, { castSource(it, aac = connection is DlnaConnection) }, { RustCore.invalidateStreamCache(it.mediaId) }, application.mixDept.messages::show)
         if (order.isNotEmpty()) {
             tv.setMediaItems(order.map { phone.getMediaItemAt(it).withoutVideo() }, order.indexOf(phone.currentMediaItemIndex), phone.currentPosition)
         }
@@ -486,6 +498,13 @@ class PlaybackService : MediaLibraryService() {
         if (tv.mediaItemCount > 0) tv.prepare()
         volumeAtStart?.let(tv::onVolume)
         Casting.status.value = CastStatus.On(device)
+    }
+
+    /** The connection outlives this service, so that it can still say goodbye to the TV. */
+    private fun connectionTo(device: CastDevice, chosen: CastDevice): TvConnection {
+        val scope = application.mixDept.appScope
+        val onEvent = { event: CastEvent -> serviceScope.launch { onCastEvent(chosen, event) }; Unit }
+        return if (device.description != null) DlnaConnection(device, scope, onEvent) else CastConnection(device, scope, onEvent)
     }
 
     /** Back to this phone, paused at the same place, because nobody expects sudden sound from it. */
@@ -530,12 +549,16 @@ class PlaybackService : MediaLibraryService() {
 
     private fun MediaItem.withoutVideo(): MediaItem = if (videoId == null) this else toTrack()?.let { withTrack(it, videoId = null) } ?: this
 
-    private fun castSource(item: MediaItem): CastSource {
+    /** True for the version of a song that every TV understands. */
+    private val Uri.wantsAac get() = isHierarchical && scheme == SCHEME && getQueryParameter("format") == "aac"
+
+    /** @param aac for TVs that may not know the newer Opus format */
+    private fun castSource(item: MediaItem, aac: Boolean): CastSource {
         item.localUri?.let { local ->
             val uri = Uri.parse(local)
             return CastSource(uri, contentResolver.getType(uri) ?: "audio/mpeg")
         }
-        val quality = when (currentSettings.audioQuality) {
+        val quality = if (aac) "standard" else when (currentSettings.audioQuality) {
             app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
             app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
             else -> "auto"
@@ -543,7 +566,7 @@ class PlaybackService : MediaLibraryService() {
         val stream = RustCore.streamUrlBlocking(item.mediaId, quality)
         // A playlist of live pieces, whose addresses the TV could not open.
         if (stream.isHls) throw IOException("Can't relay HLS")
-        return CastSource(trackUri(item.mediaId), stream.mimeType.substringBefore(';').ifBlank { "audio/mp4" })
+        return CastSource(trackUri(item.mediaId).let { if (aac) it.buildUpon().appendQueryParameter("format", "aac").build() else it }, stream.mimeType.substringBefore(';').ifBlank { "audio/mp4" })
     }
 
     /** A broken video must not stop the music. */

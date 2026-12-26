@@ -23,27 +23,11 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
-/** What the TV should play. */
-data class CastMedia(val url: String, val contentType: String, val title: String, val artist: String, val album: String?, val coverUrl: String?, val durationMs: Long)
-
-/** What the TV says it is doing. */
-data class CastPlayback(val session: Int, val state: String, val idleReason: String?, val positionMs: Long, val durationMs: Long?)
-
-/** Everything the TV can tell the app. */
-sealed interface CastEvent {
-    data class Playback(val value: CastPlayback) : CastEvent
-    data class Volume(val level: Float) : CastEvent
-    data class LoadFailed(val requestId: Int) : CastEvent
-
-    /** The connection broke, or something else is on the TV now. */
-    data object Ended : CastEvent
-}
-
 /**
  * Talks to one Chromecast: starts Google's standard media player on it and controls that player.
  * Written from the protocol itself, so the app needs no Google services.
  */
-class CastConnection(private val device: CastDevice, private val scope: CoroutineScope, private val onEvent: (CastEvent) -> Unit) {
+class CastConnection(private val device: CastDevice, private val scope: CoroutineScope, private val onEvent: (CastEvent) -> Unit) : TvConnection {
     private val requests = AtomicInteger(1)
     private val outbox = Channel<CastMessage>(Channel.UNLIMITED)
     private val launched = CompletableDeferred<Unit>()
@@ -54,10 +38,10 @@ class CastConnection(private val device: CastDevice, private val scope: Coroutin
     @Volatile private var lastHeardMs = 0L
 
     /** The phone's own address on the network it shares with the TV. */
-    val localAddress: InetAddress? get() = socket?.localAddress
+    override val localAddress: InetAddress? get() = socket?.localAddress
 
     /** Connects and starts the media player on the TV. Throws when that does not work. */
-    suspend fun open() {
+    override suspend fun open() {
         try {
             withContext(Dispatchers.IO) {
                 socket = newSocket().apply {
@@ -82,7 +66,7 @@ class CastConnection(private val device: CastDevice, private val scope: Coroutin
     }
 
     /** Returns the number that a failure of this request is reported with. */
-    fun load(media: CastMedia, positionMs: Long, play: Boolean): Int {
+    override fun load(media: CastMedia, positionMs: Long, play: Boolean): Int {
         val metadata = JSONObject().put("metadataType", 3).put("title", media.title).put("artist", media.artist).putOpt("albumName", media.album)
         media.coverUrl?.let { metadata.put("images", JSONArray().put(JSONObject().put("url", it))) }
         val item = JSONObject().put("contentId", media.url).put("streamType", "BUFFERED").put("contentType", media.contentType).put("metadata", metadata)
@@ -90,16 +74,18 @@ class CastConnection(private val device: CastDevice, private val scope: Coroutin
         return player(JSONObject().put("type", "LOAD").put("sessionId", session).put("media", item).put("autoplay", play).put("currentTime", positionMs / 1000.0))
     }
 
-    fun play(mediaSession: Int) = player(command("PLAY", mediaSession))
-    fun pause(mediaSession: Int) = player(command("PAUSE", mediaSession))
-    fun stop(mediaSession: Int) = player(command("STOP", mediaSession))
-    fun seek(mediaSession: Int, positionMs: Long) = player(command("SEEK", mediaSession).put("currentTime", positionMs / 1000.0))
-    fun askStatus() = player(JSONObject().put("type", "GET_STATUS"))
+    override fun play(mediaSession: Int) { player(command("PLAY", mediaSession)) }
+    override fun pause(mediaSession: Int) { player(command("PAUSE", mediaSession)) }
+    override fun stop(mediaSession: Int) { player(command("STOP", mediaSession)) }
+    override fun seek(mediaSession: Int, positionMs: Long) { player(command("SEEK", mediaSession).put("currentTime", positionMs / 1000.0)) }
+    override fun askStatus() { player(JSONObject().put("type", "GET_STATUS")) }
 
-    fun setVolume(level: Float) = request(RECEIVER, NS_RECEIVER, JSONObject().put("type", "SET_VOLUME").put("volume", JSONObject().put("level", level.toDouble())))
+    override fun setVolume(level: Float) {
+        request(RECEIVER, NS_RECEIVER, JSONObject().put("type", "SET_VOLUME").put("volume", JSONObject().put("level", level.toDouble())))
+    }
 
     /** Closes the media player on the TV and hangs up. */
-    fun close() {
+    override fun close() {
         if (ended) return
         session?.let { request(RECEIVER, NS_RECEIVER, JSONObject().put("type", "STOP").put("sessionId", it)) }
         send(RECEIVER, NS_CONNECTION, JSONObject().put("type", "CLOSE"))

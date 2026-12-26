@@ -22,7 +22,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.audio.EqPreset
 import app.aeri.mobile.cast.CastDevice
 import app.aeri.mobile.cast.CastStatus
-import app.aeri.mobile.cast.findCastDevices
+import app.aeri.mobile.cast.findDevices
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.TrackPreferenceEntity
 import app.aeri.mobile.playback.PlaybackControls
@@ -113,29 +113,29 @@ fun SoundSheet(settings: AppSettings, preference: TrackPreferenceEntity?, onDism
     }
 }
 
-/** Chooses where the music plays: here, or on a TV or speaker with Chromecast. */
+/** Chooses where the music plays: here, or on a TV or speaker in the same network. */
 @Composable
 fun CastSheet(onDismiss: () -> Unit) {
     val player = LocalActions.current.player
     val context = LocalContext.current
     val status by player.castStatus.collectAsStateWithLifecycle()
     val state by player.state.collectAsStateWithLifecycle()
-    val devices by remember { findCastDevices(context) }.collectAsStateWithLifecycle(emptyList())
+    val devices by remember { findDevices(context) }.collectAsStateWithLifecycle(emptyList())
     var typing by remember { mutableStateOf(false) }
     val now = status
     MixSheet(onDismiss, "Play on") { close ->
         SheetAction(Icons.Rounded.Smartphone, "This phone", { close { player.castTo(null) } }, active = now is CastStatus.Off)
         val chosen = (now as? CastStatus.On)?.device ?: (now as? CastStatus.Connecting)?.device
-        val shown = if (chosen != null && devices.none { it.host == chosen.host && it.port == chosen.port }) devices + chosen else devices
+        val shown = if (chosen != null && devices.none { it.host == chosen.host }) devices + chosen else devices
         shown.forEach { d ->
-            val here = chosen?.host == d.host && chosen.port == d.port
+            val here = chosen?.host == d.host
             SheetAction(
                 if (here && now is CastStatus.On) Icons.Rounded.CastConnected else Icons.Rounded.Cast, d.name, { if (!here) player.castTo(d) },
                 detail = if (!here) null else if (now is CastStatus.On) "Playing here" else "Connecting…", active = here
             )
         }
         state.tvVolume?.let { SliderRow("TV volume", it, 0f..1f, { v -> "${(v * 100).roundToInt()}%" }, player::setTvVolume) }
-        if (shown.isEmpty()) SettingRow("Looking for TVs and speakers…", "They need Chromecast and the same Wi-Fi as this phone.")
+        if (shown.isEmpty()) SettingRow("Looking for TVs and speakers…", "They need Chromecast or DLNA, and the same Wi-Fi as this phone.")
         SheetAction(Icons.Rounded.Add, "Enter an address", { typing = true }, detail = "If your TV isn't listed")
     }
     if (typing) {
