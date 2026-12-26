@@ -59,6 +59,12 @@ internal fun TrackEntity.toTrack() = Track(
     localUri = localUri
 )
 
+internal val Track.isUnnamed get() = title == SHARED_TRACK_TITLE && artist.isBlank()
+
+/** A shared song's real details. YouTube's radio for a song lists the song itself too. */
+internal fun Track.namedFrom(radio: List<Track>): Track =
+    if (isUnnamed) radio.find { it.id == id && it.title.isNotBlank() } ?: this else this
+
 class LibraryRepository(context: Context) {
     private val appContext = context.applicationContext
     private val dao = AeriDatabase.getInstance(appContext).libraryDao()

@@ -195,6 +195,17 @@ class PlaybackService : MediaLibraryService() {
                 )
             }
 
+            // A shared song gets its real name while it is already loaded.
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                val md = player.currentMediaItem?.mediaMetadata
+                AeriWidgetProvider.pushState(
+                    this@PlaybackService,
+                    md?.title?.toString(),
+                    md?.artist?.toString(),
+                    player.isPlaying
+                )
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 retryJob?.cancel()
                 retryAttempt = 0

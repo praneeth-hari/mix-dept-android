@@ -24,6 +24,8 @@ import app.aeri.mobile.data.SavedAlbum
 import app.aeri.mobile.data.SecureCookieStore
 import app.aeri.mobile.data.SettingsDataStore
 import app.aeri.mobile.data.TrackFrequency
+import app.aeri.mobile.data.isUnnamed
+import app.aeri.mobile.data.namedFrom
 import app.aeri.mobile.domain.AiTrackSuggestion
 import app.aeri.mobile.domain.ListeningStats
 import app.aeri.mobile.domain.OpenAiCompatibleProvider
@@ -534,10 +536,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (queue.size == 1 && !track.isLocal) {
             viewModelScope.launch {
                 try {
-                    val radioTracks = RustCore.radio(track.id).filter { it.id != track.id }
-                    if (_ui.value.currentTrack?.id == track.id && radioTracks.isNotEmpty()) {
-                        val merged = listOf(track) + radioTracks
-                        _ui.value = _ui.value.copy(queue = merged, queueIndex = 0)
+                    val radio = RustCore.radio(track.id)
+                    if (_ui.value.currentTrack?.id == track.id && radio.isNotEmpty()) {
+                        val named = track.namedFrom(radio)
+                        val radioTracks = radio.filter { it.id != track.id }
+                        _ui.value = _ui.value.copy(currentTrack = named, queue = listOf(named) + radioTracks, queueIndex = 0)
+                        if (named != track) {
+                            lastLoggedTrack = named
+                            controller?.takeIf { it.currentMediaItem?.mediaId == named.id }
+                                ?.let { it.replaceMediaItem(it.currentMediaItemIndex, named.toMediaItem()) }
+                            fetchLyrics(named)
+                        }
                         controller?.addMediaItems(radioTracks.map { it.toMediaItem() })
                         persistQueueSnapshot()
                     }
@@ -643,6 +652,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fetchLyrics(track: Track) {
+        if (track.isUnnamed) return
         viewModelScope.launch {
             _ui.value = _ui.value.copy(isLoadingLyrics = true)
             try {
