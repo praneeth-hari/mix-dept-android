@@ -45,6 +45,12 @@ impl YtmApi {
         self.ensure_web(http).await.visitor_data
     }
 
+    /// YouTube refuses every stream asked for under some visitor ids, so the next call fetches a new one.
+    /// Must not be called from async code.
+    pub fn forget_visitor(&self) {
+        *self.web.blocking_lock() = None;
+    }
+
     async fn ensure_web(&self, http: &reqwest::Client) -> WebState {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -210,4 +216,17 @@ fn extract_cookie<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_the_visitor_drops_the_kept_one() {
+        let api = YtmApi::new();
+        *api.web.blocking_lock() = Some(WebState { version: "1".into(), visitor_data: "refused".into(), fetched_at: u64::MAX });
+        api.forget_visitor();
+        assert!(api.web.blocking_lock().is_none());
+    }
 }

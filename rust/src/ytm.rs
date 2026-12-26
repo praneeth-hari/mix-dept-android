@@ -979,6 +979,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_unfiltered_search_item_sections() {
+        let text = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+        let section = |item: Value| json!({ "itemSectionRenderer": { "contents": [{ "musicResponsiveListItemRenderer": item }] } });
+        let fixture = json!({ "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+            "sectionListRenderer": { "contents": [
+                section(json!({ "playlistItemData": { "videoId": "vid1" }, "flexColumns": [text("Song One"), text("Singer")] })),
+                section(json!({ "navigationEndpoint": { "browseEndpoint": { "browseId": "UCabc" } }, "flexColumns": [text("Singer"), text("Artist")] })),
+            ] }
+        } } }] } } });
+
+        let shelves = parse_search_response(&fixture);
+
+        assert_eq!(shelves.len(), 2);
+        assert_eq!(shelves[0].tracks[0].id, "vid1");
+        assert_eq!(shelves[1].cards[0].kind, "artist");
+    }
+
+    #[test]
     fn parses_browse_and_fills_missing_track_fields() {
         let fixture = json!({
             "header": {

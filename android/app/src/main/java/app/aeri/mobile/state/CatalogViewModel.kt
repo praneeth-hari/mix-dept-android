@@ -163,9 +163,10 @@ class CatalogViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun editSearch(input: String) {
-        search.update { it.copy(input = input, suggestions = if (input.isBlank()) emptyList() else it.suggestions) }
+        // Emptying the box also drops a search still on its way.
+        if (input.isBlank()) return clearSearch()
+        search.update { it.copy(input = input) }
         suggestionJob?.cancel()
-        if (input.isBlank()) return
         suggestionJob = viewModelScope.launch {
             delay(200)
             val found = try {
@@ -192,6 +193,6 @@ class CatalogViewModel(application: Application) : AndroidViewModel(application)
         suggestionJob?.cancel()
         jobs["search"]?.cancel()
         searchResults.value = Loadable.Ready(emptyList())
-        search.value = SearchState()
+        search.value = SearchState(filter = search.value.filter)
     }
 }

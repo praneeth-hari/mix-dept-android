@@ -23,7 +23,9 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -139,14 +141,19 @@ fun LibraryScreen() {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = PagePadding, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Library", style = Mix.type.headlineMedium, color = Mix.colors.text, modifier = Modifier.weight(1f).semantics { heading() })
-            MixIconButton(Icons.Rounded.BarChart, "Listening insights", { actions.nav.open(Route.Insights) })
             MixIconButton(Icons.Rounded.Search, "Search library", { searching = !searching; if (!searching) query = "" }, active = searching)
             MixIconButton(Icons.Rounded.Add, "New playlist", { creating = true })
+            MixIconButton(Icons.Rounded.Settings, "Settings", { actions.nav.open(Route.Settings) })
+        }
+        ChipRow {
+            MixChip("Insights & recap", false, { actions.nav.open(Route.Insights) }, icon = Icons.Rounded.BarChart)
+            MixChip("Import playlist", false, { importing = true }, icon = Icons.Rounded.FileOpen)
+            MixChip("Ask AI", false, actions.showAi, icon = Icons.Rounded.AutoAwesome)
         }
         if (searching) MixTextField(query, { query = it }, "Search ${tab.label.lowercase()}", Modifier.padding(horizontal = PagePadding).padding(bottom = 4.dp))
         ChipRow { LibraryTab.entries.forEach { t -> MixChip(t.label, t == tab, { tab = t }) } }
         when (tab) {
-            LibraryTab.PLAYLISTS -> PlaylistList(query, { creating = true }, { importing = true })
+            LibraryTab.PLAYLISTS -> PlaylistList(query) { creating = true }
             LibraryTab.LIKED -> {
                 val liked by actions.library.favorites.collectAsStateWithLifecycle()
                 TrackCollection(liked, query, Icons.Rounded.FavoriteBorder, "No liked songs yet", "Tap the heart on any song to keep it here.", "Remove from Liked", actions.library::unlikeAll)
@@ -178,7 +185,7 @@ fun LibraryScreen() {
 private fun NoMatches(query: String) = MessageState(Icons.Rounded.SearchOff, "No matches", "Nothing here matches “${query.trim()}”.")
 
 @Composable
-private fun PlaylistList(query: String, onCreate: () -> Unit, onImport: () -> Unit) {
+private fun PlaylistList(query: String, onCreate: () -> Unit) {
     val actions = LocalActions.current
     val all by actions.library.playlists.collectAsStateWithLifecycle()
     val shown = all.filter { it.name.contains(query.trim(), true) }
@@ -190,11 +197,6 @@ private fun PlaylistList(query: String, onCreate: () -> Unit, onImport: () -> Un
             shown.isEmpty() -> item { NoMatches(query) }
         }
         items(shown, key = { it.id }) { p -> PlaylistRow(p) { actions.nav.open(Route.Playlist(p.id)) } }
-        item(key = "import") {
-            Row(Modifier.fillMaxWidth().padding(PagePadding), horizontalArrangement = Arrangement.Center) {
-                PillButton("Import playlist", onImport, icon = Icons.Rounded.FileOpen)
-            }
-        }
     }
 }
 

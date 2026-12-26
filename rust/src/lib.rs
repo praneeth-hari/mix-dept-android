@@ -230,6 +230,11 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeSetRegion(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeForgetVisitor(_env: JNIEnv, _class: JClass) {
+    API.forget_visitor();
+}
+
+#[no_mangle]
 pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeCharts(
     mut env: JNIEnv,
     _class: JClass,

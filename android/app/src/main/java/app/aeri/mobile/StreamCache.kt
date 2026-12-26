@@ -22,4 +22,6 @@ class StreamCache(private val lifetimeMs: Long = 15 * 60 * 1000L, private val no
     fun forget(videoId: String) {
         entries.remove(videoId)
     }
+
+    fun clear() = entries.clear()
 }

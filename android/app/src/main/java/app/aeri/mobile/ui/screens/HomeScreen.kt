@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -122,12 +123,17 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
                 color = Mix.colors.text,
                 modifier = Modifier.weight(1f).semantics { heading() }
             )
-            MixIconButton(Icons.Rounded.AutoAwesome, "Ask AI for songs", actions.showAi)
             MixIconButton(Icons.Rounded.Search, "Search", { actions.nav.jumpTo(Tab.SEARCH) })
             MixIconButton(Icons.Rounded.Settings, "Settings", { actions.nav.open(Route.Settings) })
         }
         PullToRefreshBox(refreshing, { actions.catalog.refreshHome() }, Modifier.weight(1f)) {
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = pagePadding(LocalBottomSpace.current)) {
+                item(key = "shortcuts") {
+                    ChipRow {
+                        MixChip("Ask AI", false, actions.showAi, icon = Icons.Rounded.AutoAwesome)
+                        MixChip("Insights & recap", false, { actions.nav.open(Route.Insights) }, icon = Icons.Rounded.BarChart)
+                    }
+                }
                 if (chips.isNotEmpty()) item(key = "chips") {
                     ChipRow {
                         chips.forEach { c ->
@@ -145,7 +151,7 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
                     })
                     CardRow {
                         items(tracks, key = { it.id }) { t ->
-                            MusicCard(t.title, t.artist, t.thumbUrl, "track", { actions.player.play(t) }, onLongClick = { actions.showTrackMenu(t, null) })
+                            MusicCard(t.title, t.artist, t.thumbUrl, "track", { actions.player.play(t) }, onMore = { actions.showTrackMenu(t, null) })
                         }
                     }
                 }

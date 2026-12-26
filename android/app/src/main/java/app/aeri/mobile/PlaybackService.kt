@@ -30,6 +30,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
@@ -166,6 +168,13 @@ class PlaybackService : MediaLibraryService() {
 
         val hybridDataSourceFactory = DefaultDataSource.Factory(this, cacheFactory)
 
+        // Asking again for a refused address never works; onPlayerError gets a new one instead.
+        val refusalsFailFast = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+                if ((info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode == 403) C.TIME_UNSET
+                else super.getRetryDelayMsFor(info)
+        }
+
         // The sound chain needs decoded PCM, so audio offload stays off.
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
@@ -173,7 +182,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         val player = ExoPlayer.Builder(this, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(hybridDataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(hybridDataSourceFactory).setLoadErrorHandlingPolicy(refusalsFailFast))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -306,6 +315,8 @@ class PlaybackService : MediaLibraryService() {
                     attempt = retryAttempt,
                     isWifiOnlyBlocked = hasCause<WifiOnlyBlockedException>(error)
                 )
+
+                if (httpStatus == 403) RustCore.renewStreams()
 
                 when (action) {
                     PlaybackFailureAction.SWITCH_TO_HLS -> {

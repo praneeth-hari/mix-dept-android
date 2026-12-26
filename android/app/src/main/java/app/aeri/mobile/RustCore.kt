@@ -214,6 +214,7 @@ object RustCore {
     external fun nativeCharts(country: String): String
     external fun nativeRelated(videoId: String): String
     external fun nativeSetRegion(region: String)
+    external fun nativeForgetVisitor()
     external fun nativeRadio(videoId: String, playlistId: String): String
     external fun nativeStreamUrl(videoId: String): String
     external fun nativeStreamUrlWithQuality(videoId: String, quality: String): String
@@ -266,6 +267,12 @@ object RustCore {
     private val streams = StreamCache()
 
     fun invalidateStreamCache(videoId: String) = streams.forget(videoId)
+
+    /** After a refusal: every address issued to this visitor is suspect, so start over as a new one. */
+    fun renewStreams() {
+        streams.clear()
+        nativeForgetVisitor()
+    }
 
     /** The most recently resolved stream of a track, whatever its quality. */
     fun getCachedStream(videoId: String): StreamInfo? = streams.latest(videoId)

@@ -1,6 +1,9 @@
 package app.aeri.mobile.ui.screens
 
+import android.app.StatusBarManager
+import android.appwidget.AppWidgetManager
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -28,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -86,6 +90,8 @@ import app.aeri.mobile.data.ThemeMode
 import app.aeri.mobile.lyrics.Romanizer
 import app.aeri.mobile.state.Route
 import app.aeri.mobile.state.dataOrNull
+import app.aeri.mobile.system.AeriQuickSettingsTile
+import app.aeri.mobile.system.AeriWidgetProvider
 import app.aeri.mobile.ui.LocalActions
 import app.aeri.mobile.ui.components.ChipRow
 import app.aeri.mobile.ui.components.ChoiceRow
@@ -111,7 +117,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class SettingsGroup(val label: String, val detail: String, val icon: ImageVector) {
-    GENERAL("General", "Row size, vibration, music links", Icons.Rounded.Smartphone),
+    GENERAL("General", "Row size, widget, quick tile, music links", Icons.Rounded.Smartphone),
     APPEARANCE("Appearance", "Theme, accent color, motion", Icons.Rounded.Palette),
     PLAYER("Player", "Now Playing layout and backdrop", Icons.Rounded.PlayCircle),
     PLAYBACK("Playback", "Autoplay, speed, fades, long tracks", Icons.Rounded.Tune),
@@ -135,6 +141,8 @@ fun SettingsScreen() {
     Column(Modifier.fillMaxSize()) {
         PageHeader("Settings", actions.nav::back)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(LocalBottomSpace.current)) {
+            item { SettingRow("Insights & recap", "Play counts, streaks and a shareable recap", { actions.nav.open(Route.Insights) }, Icons.Rounded.BarChart) }
+            item { SettingRow("Ask AI", "Describe a mood and get songs", actions.showAi, Icons.Rounded.AutoAwesome) }
             items(SettingsGroup.entries, key = { it.name }) { g ->
                 SettingRow(g.label, g.detail, { actions.nav.open(Route.SettingsGroup(g.name)) }, g.icon)
             }
@@ -179,6 +187,28 @@ private fun Context.openSystemPage(action: String, onMissing: () -> Unit, build:
     }
 }
 
+private fun Context.requestWidget(tell: (String) -> Unit) {
+    val manager = AppWidgetManager.getInstance(this)
+    val asked = manager.isRequestPinAppWidgetSupported &&
+        manager.requestPinAppWidget(ComponentName(this, AeriWidgetProvider::class.java), null, null)
+    if (!asked) tell("Long-press your home screen, choose Widgets, then MIX DEPT.")
+}
+
+private fun Context.requestTile(tell: (String) -> Unit) {
+    val statusBar = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) getSystemService(StatusBarManager::class.java) else null
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || statusBar == null) {
+        return tell("Open Quick Settings, tap edit, then drag in the MIX DEPT tile.")
+    }
+    statusBar.requestAddTileService(
+        ComponentName(this, AeriQuickSettingsTile::class.java),
+        getString(R.string.app_name),
+        android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher_foreground),
+        mainExecutor
+    ) { result ->
+        if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) tell("The tile is already added.")
+    }
+}
+
 @Composable
 private fun General(s: AppSettings) {
     val set = LocalActions.current.library::updateSettings
@@ -186,6 +216,8 @@ private fun General(s: AppSettings) {
     val messages = rememberMessages()
     SwitchRow("Compact rows", "Fit more songs on screen", s.compactMode, { v -> set { it.setCompactMode(v) } })
     SwitchRow("Vibrate on player buttons", null, s.hapticFeedback, { v -> set { it.setHapticFeedback(v) } })
+    SettingRow("Add player widget", "Play, pause and skip from your home screen", { context.requestWidget(messages::show) })
+    SettingRow("Add Quick Settings tile", "Play or pause from the notification shade", { context.requestTile(messages::show) })
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         SettingRow("Open music links here", "Choose which music.youtube.com links open in MIX DEPT", {
             context.openSystemPage(Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, { messages.show("This phone has no link settings page.") }) {

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -169,20 +170,29 @@ fun MusicCard(
     kind: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    onLongClick: (() -> Unit)? = null
+    /** Opens the item's options, from its button or a long press. */
+    onMore: (() -> Unit)? = null
 ) {
     val artist = kind == "artist"
     Column(
-        modifier.width(if (artist) 128.dp else 152.dp).pressable(onClick, onLongClick, scale = 0.965f).padding(bottom = 6.dp),
+        modifier.width(if (artist) 128.dp else 152.dp).pressable(onClick, onMore, scale = 0.965f).padding(bottom = 6.dp),
         horizontalAlignment = if (artist) Alignment.CenterHorizontally else Alignment.Start
     ) {
-        Artwork(
-            thumbUrl,
-            Modifier.size(if (artist) 128.dp else 152.dp),
-            px = 400,
-            shape = if (artist) CircleShape else Radius.art,
-            fallback = cardFallback(kind)
-        )
+        Box {
+            Artwork(
+                thumbUrl,
+                Modifier.size(if (artist) 128.dp else 152.dp),
+                px = 400,
+                shape = if (artist) CircleShape else Radius.art,
+                fallback = cardFallback(kind)
+            )
+            if (onMore != null) IconButton(onMore, Modifier.align(Alignment.TopEnd).size(48.dp)) {
+                Icon(
+                    Icons.Rounded.MoreVert, "Options for $title", tint = Color.White,
+                    modifier = Modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)).padding(4.dp).size(18.dp)
+                )
+            }
+        }
         Spacer(Modifier.height(8.dp))
         val align = if (artist) TextAlign.Center else TextAlign.Start
         Text(title, style = Mix.type.titleSmall, color = Mix.colors.text, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = align)
@@ -254,7 +264,7 @@ fun ShelfSection(shelf: Shelf, subtitle: String? = null, title: String = shelf.t
             }
             else -> CardRow {
                 itemsIndexed(shelf.tracks) { _, t ->
-                    MusicCard(t.title, t.artist, t.thumbUrl, "track", { actions.player.play(t) }, onLongClick = { actions.showTrackMenu(t, null) })
+                    MusicCard(t.title, t.artist, t.thumbUrl, "track", { actions.player.play(t) }, onMore = { actions.showTrackMenu(t, null) })
                 }
                 itemsIndexed(shelf.cards) { _, c -> MusicCard(c.title, c.subtitle, c.thumbUrl, c.kind, { actions.openCard(c) }) }
             }
