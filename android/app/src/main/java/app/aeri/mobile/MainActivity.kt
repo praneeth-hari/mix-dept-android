@@ -13,6 +13,7 @@ import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -31,11 +32,14 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -83,7 +87,10 @@ fun AeriApp(
     onConsumeDeepLink: () -> Unit = {}
 ) {
     val state by vm.ui.collectAsState()
-    var tab by remember { mutableIntStateOf(0) } // 0=Home, 1=Explore, 2=Search, 3=Library
+    var tab by rememberSaveable { mutableIntStateOf(0) } // 0=Home, 1=Explore, 2=Search, 3=Library
+    // Held here so the Library keeps its place while an album or artist page is open.
+    var librarySubTab by rememberSaveable { mutableIntStateOf(0) }
+    var libraryPlaylistId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showStats by remember { mutableStateOf(false) }
@@ -108,6 +115,9 @@ fun AeriApp(
 
     LaunchedEffect(deepLink) {
         val uri = deepLink ?: return@LaunchedEffect
+        showSettings = false
+        showStats = false
+        showNowPlaying = false
         when (val target = DeepLinkParser.parse(uri.toString())) {
             is DeepLinkTarget.OpenSearch -> { tab = 2; vm.closeBrowse() }
             is DeepLinkTarget.OpenLibrary -> { tab = 3; vm.closeBrowse() }
@@ -121,6 +131,13 @@ fun AeriApp(
         }
         onConsumeDeepLink()
     }
+
+    // System Back steps out one level instead of leaving the app. Later handlers win.
+    BackHandler(enabled = tab != 0) { tab = 0 }
+    BackHandler(enabled = libraryPlaylistId != null && tab == 3) { libraryPlaylistId = null }
+    BackHandler(enabled = state.browseData != null) { vm.closeBrowse() }
+    BackHandler(enabled = showStats) { showStats = false }
+    BackHandler(enabled = showSettings) { showSettings = false }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -176,7 +193,9 @@ fun AeriApp(
                     state = state,
                     vm = vm,
                     onSignIn = { showSignInWebView = true },
-                    onBack = { showSettings = false }
+                    onBack = { showSettings = false },
+                    onOpenStats = { showSettings = false; showStats = true },
+                    onOpenAi = { showAiAssistant = true }
                 )
                 showStats -> StatsScreen(
                     state = state,
@@ -199,13 +218,16 @@ fun AeriApp(
                     onRefresh = { vm.loadHome(state.selectedChipParams) },
                     onOpenAi = { showAiAssistant = true },
                     onOpenSettings = { showSettings = true },
+                    onOpenStats = { showStats = true },
                     onTrackMore = { contextMenuTrack = it }
                 )
                 tab == 1 -> ExploreScreen(
                     explore = state.explore,
+                    isLoading = state.isLoadingExplore,
                     onRefresh = { vm.loadExplore() },
                     onPlayTrack = { t -> vm.playTrack(t) },
-                    onOpenCard = { c -> vm.openBrowse(c.id) }
+                    onOpenCard = { c -> vm.openBrowse(c.id) },
+                    onTrackMore = { contextMenuTrack = it }
                 )
                 tab == 2 -> SearchScreen(
                     state = state,
@@ -220,6 +242,12 @@ fun AeriApp(
                 else -> LibraryScreen(
                     state = state,
                     vm = vm,
+                    subTab = librarySubTab,
+                    onSubTabChange = { librarySubTab = it },
+                    selectedPlaylistId = libraryPlaylistId,
+                    onSelectPlaylist = { libraryPlaylistId = it },
+                    onOpenAi = { showAiAssistant = true },
+                    onOpenSettings = { showSettings = true },
                     onOpenAlbum = { vm.openBrowse(it) },
                     onOpenArtist = { vm.openBrowse(it) },
                     onOpenStats = { showStats = true },
@@ -248,7 +276,8 @@ fun AeriApp(
             state = state,
             vm = vm,
             onDismiss = { showNowPlaying = false },
-            onAddToPlaylist = { addToPlaylistTrack = it }
+            onAddToPlaylist = { addToPlaylistTrack = it },
+            onOpenSettings = { showNowPlaying = false; showSettings = true }
         )
     }
 
@@ -304,6 +333,7 @@ fun HomeScreen(
     onRefresh: () -> Unit,
     onOpenAi: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenStats: () -> Unit,
     onTrackMore: (Track) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -314,11 +344,12 @@ fun HomeScreen(
         ) {
             Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Row {
-                IconButton(onClick = onOpenAi) { Icon(Icons.Default.AutoAwesome, contentDescription = "AI Assistant") }
                 IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
                 IconButton(onClick = onOpenSettings) { Icon(Icons.Default.Settings, contentDescription = "Settings") }
             }
         }
+
+        FeatureShortcuts(onOpenAi = onOpenAi, onOpenStats = onOpenStats)
 
         val home = state.home
         if (home != null && home.chips.isNotEmpty()) {
@@ -377,6 +408,7 @@ fun HomeScreen(
                                         title = h.track.title,
                                         subtitle = h.track.artist,
                                         thumbUrl = h.track.thumbUrl,
+                                        onMoreClick = { onTrackMore(h.track) },
                                         onClick = { onPlayTrack(h.track, null) }
                                     )
                                 }
@@ -415,7 +447,8 @@ fun HomeScreen(
                     ShelfSection(
                         shelf = shelf,
                         onPlayTrack = { t -> onPlayTrack(t, null) },
-                        onOpenCard = onOpenCard
+                        onOpenCard = onOpenCard,
+                        onTrackMore = onTrackMore
                     )
                 }
             }
@@ -424,11 +457,32 @@ fun HomeScreen(
 }
 
 @Composable
+private fun FeatureShortcuts(onOpenAi: () -> Unit, onOpenStats: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        AssistChip(
+            onClick = onOpenAi,
+            label = { Text("AI Assistant") },
+            leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) }
+        )
+        AssistChip(
+            onClick = onOpenStats,
+            label = { Text("Stats & Recap") },
+            leadingIcon = { Icon(Icons.Default.BarChart, contentDescription = null, modifier = Modifier.size(18.dp)) }
+        )
+    }
+}
+
+@Composable
 fun ExploreScreen(
     explore: HomeData?,
+    isLoading: Boolean,
     onRefresh: () -> Unit,
     onPlayTrack: (Track) -> Unit,
-    onOpenCard: (Card) -> Unit
+    onOpenCard: (Card) -> Unit,
+    onTrackMore: (Track) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -439,17 +493,19 @@ fun ExploreScreen(
             Text("Explore & Charts", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
         }
-        if (explore == null) {
+        if (explore == null && isLoading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Button(onClick = onRefresh) { Text("Load Explore") }
+                CircularProgressIndicator()
             }
+        } else if (explore == null) {
+            EmptyState(Icons.Default.WifiOff, "Could not load Explore", "Retry", onRefresh)
         } else {
             LazyColumn(
                 contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
                 items(explore.shelves) { shelf ->
-                    ShelfSection(shelf = shelf, onPlayTrack = onPlayTrack, onOpenCard = onOpenCard)
+                    ShelfSection(shelf = shelf, onPlayTrack = onPlayTrack, onOpenCard = onOpenCard, onTrackMore = onTrackMore)
                 }
             }
         }
@@ -460,7 +516,8 @@ fun ExploreScreen(
 private fun ShelfSection(
     shelf: Shelf,
     onPlayTrack: (Track) -> Unit,
-    onOpenCard: (Card) -> Unit
+    onOpenCard: (Card) -> Unit,
+    onTrackMore: (Track) -> Unit
 ) {
     Column {
         if (shelf.title.isNotEmpty()) {
@@ -481,6 +538,7 @@ private fun ShelfSection(
                         title = track.title,
                         subtitle = track.artist,
                         thumbUrl = track.thumbUrl,
+                        onMoreClick = { onTrackMore(track) },
                         onClick = { onPlayTrack(track) }
                     )
                 }
@@ -523,6 +581,16 @@ fun SearchScreen(
                 onQueryChange(spoken)
                 onSearch(spoken, state.searchFilter)
             }
+        }
+    }
+
+    // Close the keyboard once a search has been submitted, so it does not cover the results.
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(state.submittedQuery) {
+        if (state.submittedQuery.isNotEmpty()) {
+            keyboard?.hide()
+            focusManager.clearFocus()
         }
     }
 
@@ -569,21 +637,7 @@ fun SearchScreen(
             }
         }
 
-        if (state.searchSuggestions.isNotEmpty() && state.searchResults.isEmpty()) {
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(state.searchSuggestions) { sug ->
-                    ListItem(
-                        headlineContent = { Text(sug) },
-                        leadingContent = { Icon(Icons.Default.Search, contentDescription = null) },
-                        modifier = Modifier.clickable { onSearch(sug, state.searchFilter) }
-                    )
-                }
-            }
-        } else if (state.isSearching) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-        } else if (state.searchResults.isEmpty() && state.searchQuery.isBlank()) {
+        if (state.searchQuery.isBlank()) {
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                 if (state.searchHistory.isNotEmpty()) {
                     Row(
@@ -614,6 +668,31 @@ fun SearchScreen(
                     }
                 }
             }
+        } else if (state.searchQuery != state.submittedQuery) {
+            // Still typing: offer the typed text first, then suggestions.
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(listOf(state.searchQuery) + state.searchSuggestions.filter { it != state.searchQuery }) { sug ->
+                    ListItem(
+                        headlineContent = { Text(if (sug == state.searchQuery) "Search for \"$sug\"" else sug) },
+                        leadingContent = { Icon(Icons.Default.Search, contentDescription = null) },
+                        modifier = Modifier.clickable { onSearch(sug, state.searchFilter) }
+                    )
+                }
+            }
+        } else if (state.isSearching) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        } else if (state.searchError != null) {
+            EmptyState(Icons.Default.WifiOff, "Search failed. Check your internet connection.", "Retry") {
+                onSearch(state.searchQuery, state.searchFilter)
+            }
+        } else if (state.searchResults.isEmpty()) {
+            EmptyState(
+                Icons.Default.SearchOff,
+                "No results for \"${state.searchQuery}\"",
+                if (state.searchFilter.isNotEmpty()) "Search all categories" else null
+            ) { onSearch(state.searchQuery, "") }
         } else {
             LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                 state.searchResults.forEach { shelf ->
@@ -754,7 +833,8 @@ fun BrowseScreen(
                 ShelfSection(
                     shelf = shelf,
                     onPlayTrack = { t -> vm.playTrack(t) },
-                    onOpenCard = { c -> vm.openBrowse(c.id) }
+                    onOpenCard = { c -> vm.openBrowse(c.id) },
+                    onTrackMore = onTrackMore
                 )
             }
         }

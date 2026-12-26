@@ -1,5 +1,12 @@
 package app.aeri.mobile.ui
 
+import android.app.StatusBarManager
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Context
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -7,10 +14,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -22,13 +31,17 @@ import app.aeri.mobile.audio.MediaCacheProvider
 import app.aeri.mobile.data.AudioQuality
 import app.aeri.mobile.data.PlayerLayout
 import app.aeri.mobile.data.ThemeMode
+import app.aeri.mobile.system.AeriQuickSettingsTile
+import app.aeri.mobile.system.AeriWidgetProvider
 
 @Composable
 fun SettingsScreen(
     state: UiState,
     vm: MainViewModel,
     onSignIn: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenStats: () -> Unit,
+    onOpenAi: () -> Unit
 ) {
     val s = state.settings
     var showAiDialog by remember { mutableStateOf(false) }
@@ -46,6 +59,17 @@ fun SettingsScreen(
         }
 
         LazyColumn(contentPadding = PaddingValues(bottom = 32.dp)) {
+            item { SectionHeader("Features") }
+            item { LinkSetting("Listening Stats & Recap", "Play counts, streaks, mixes and a shareable recap", onOpenStats) }
+            item { LinkSetting("AI Music Assistant", "Describe a mood and get song suggestions", onOpenAi) }
+
+            item { SectionHeader("Home Screen & Shortcuts") }
+            item {
+                val context = LocalContext.current
+                LinkSetting("Add player widget", "Play, pause and skip from your home screen") { requestWidget(context) }
+                LinkSetting("Add Quick Settings tile", "Play or pause from the notification shade") { requestTile(context) }
+            }
+
             item { SectionHeader("Playback & Audio") }
             item {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -126,7 +150,7 @@ fun SettingsScreen(
                     FilterChip(
                         selected = state.sleepAtEndOfTrack,
                         onClick = { vm.toggleEndOfTrackSleepTimer() },
-                        label = { Text("End") }
+                        label = { Text("End of track") }
                     )
                     if (state.sleepTimerRemainingSec != null || state.sleepAtEndOfTrack) {
                         TextButton(onClick = { vm.cancelSleepTimer() }) { Text("Off") }
@@ -249,7 +273,7 @@ fun SettingsScreen(
             item {
                 ListItem(
                     headlineContent = { Text(stringResource(R.string.brand_full_name)) },
-                    supportingContent = { Text("Version 0.1.0 • Jetpack Compose + Media3 + Rust") }
+                    supportingContent = { Text("Version 0.1.1 • Jetpack Compose + Media3 + Rust") }
                 )
             }
             item {
@@ -308,6 +332,43 @@ fun SettingsScreen(
             confirmButton = { TextButton(onClick = { showLicenses = false }) { Text("Close") } }
         )
     }
+}
+
+private fun requestWidget(context: Context) {
+    val manager = AppWidgetManager.getInstance(context)
+    val pinned = manager.isRequestPinAppWidgetSupported &&
+        manager.requestPinAppWidget(ComponentName(context, AeriWidgetProvider::class.java), null, null)
+    if (!pinned) {
+        Toast.makeText(context, "Long-press your home screen, choose Widgets, then MIX DEPT", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun requestTile(context: Context) {
+    val statusBar = context.getSystemService(StatusBarManager::class.java)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && statusBar != null) {
+        statusBar.requestAddTileService(
+            ComponentName(context, AeriQuickSettingsTile::class.java),
+            context.getString(R.string.app_name),
+            Icon.createWithResource(context, R.drawable.ic_launcher_foreground),
+            context.mainExecutor
+        ) { result ->
+            if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                Toast.makeText(context, "The tile is already added", Toast.LENGTH_SHORT).show()
+            }
+        }
+    } else {
+        Toast.makeText(context, "Open Quick Settings, tap edit, then drag in the MIX DEPT tile", Toast.LENGTH_LONG).show()
+    }
+}
+
+@Composable
+private fun LinkSetting(title: String, subtitle: String, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = { Text(subtitle) },
+        trailingContent = { Icon(Icons.Default.ChevronRight, contentDescription = null) },
+        modifier = Modifier.clickable(onClick = onClick)
+    )
 }
 
 @Composable

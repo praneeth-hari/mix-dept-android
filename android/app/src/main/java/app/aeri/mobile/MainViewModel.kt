@@ -29,6 +29,7 @@ import app.aeri.mobile.domain.OpenAiCompatibleProvider
 import app.aeri.mobile.domain.PersonalizedMix
 import app.aeri.mobile.domain.RecommendationEngine
 import app.aeri.mobile.domain.StatsCalculator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -53,6 +54,9 @@ data class UiState(
     val searchHistory: List<String> = emptyList(),
     val searchResults: List<Shelf> = emptyList(),
     val isSearching: Boolean = false,
+    val submittedQuery: String = "",
+    val searchError: String? = null,
+    val isLoadingExplore: Boolean = false,
     val browseData: BrowseData? = null,
     val currentBrowseId: String? = null,
     val isLoadingBrowse: Boolean = false,
@@ -111,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var controller: MediaController? = null
     private var sleepJob: Job? = null
     private var suggestionJob: Job? = null
+    private var searchJob: Job? = null
     private var lastLoggedTrack: Track? = null
     private var lastLoggedPosMs: Long = 0L
 
@@ -378,10 +383,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadExplore() {
         viewModelScope.launch {
+            _ui.value = _ui.value.copy(isLoadingExplore = true)
             try {
                 val data = RustCore.explore()
-                _ui.value = _ui.value.copy(explore = data)
+                _ui.value = _ui.value.copy(explore = data, isLoadingExplore = false)
             } catch (_: Exception) {
+                _ui.value = _ui.value.copy(isLoadingExplore = false)
             }
         }
     }
@@ -390,7 +397,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = _ui.value.copy(searchQuery = query)
         suggestionJob?.cancel()
         if (query.isBlank()) {
-            _ui.value = _ui.value.copy(searchSuggestions = emptyList(), searchResults = emptyList())
+            searchJob?.cancel()
+            _ui.value = _ui.value.copy(
+                searchSuggestions = emptyList(),
+                searchResults = emptyList(),
+                submittedQuery = "",
+                searchError = null,
+                isSearching = false
+            )
             return
         }
         suggestionJob = viewModelScope.launch {
@@ -404,19 +418,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun search(query: String, filter: String = _ui.value.searchFilter) {
-        _ui.value = _ui.value.copy(searchQuery = query, searchFilter = filter, searchSuggestions = emptyList())
+        // Drop any in-flight work so a slow older response cannot replace this one.
+        suggestionJob?.cancel()
+        searchJob?.cancel()
+        _ui.value = _ui.value.copy(
+            searchQuery = query,
+            searchFilter = filter,
+            searchSuggestions = emptyList(),
+            searchError = null
+        )
         if (query.isBlank()) {
-            _ui.value = _ui.value.copy(searchResults = emptyList(), isSearching = false)
+            _ui.value = _ui.value.copy(searchResults = emptyList(), submittedQuery = "", isSearching = false)
             return
         }
-        viewModelScope.launch {
-            _ui.value = _ui.value.copy(isSearching = true, errorMessage = null)
+        searchJob = viewModelScope.launch {
+            _ui.value = _ui.value.copy(isSearching = true, submittedQuery = query, searchResults = emptyList())
             repository.recordSearch(query)
             try {
                 val res = RustCore.search(query, filter)
                 _ui.value = _ui.value.copy(searchResults = res, isSearching = false)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(isSearching = false, errorMessage = e.message)
+                _ui.value = _ui.value.copy(isSearching = false, searchError = e.message ?: "Unknown error")
             }
         }
     }

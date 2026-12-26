@@ -289,6 +289,26 @@ pub async fn search(api: &YtmApi, http: &reqwest::Client, query: &str, filter: &
     Ok(parse_search_response(&resp))
 }
 
+fn push_search_item(it: &Value, tracks: &mut Vec<TrackDto>, cards: &mut Vec<CardDto>) {
+    if let Some(t) = parse_list_item(it) {
+        tracks.push(t);
+        return;
+    }
+    let item = &it["musicResponsiveListItemRenderer"];
+    let Some(bid) = item["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str() else {
+        return;
+    };
+    let cols = item["flexColumns"].as_array();
+    let col = |i: usize| {
+        cols.and_then(|c| c.get(i))
+            .map(|c| runs_text(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+            .unwrap_or_default()
+    };
+    let thumb_url = best_thumb(&item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]);
+    let kind = if bid.starts_with("UC") { "artist" } else if bid.starts_with("MPREb_") { "album" } else { "playlist" };
+    cards.push(CardDto { id: bid.to_owned(), title: col(0), subtitle: col(1), kind: kind.to_owned(), thumb_url });
+}
+
 pub(crate) fn parse_search_response(resp: &Value) -> Vec<ShelfDto> {
     let tabs = resp["contents"]["tabbedSearchResultsRenderer"]["tabs"]
         .as_array()
@@ -301,7 +321,16 @@ pub(crate) fn parse_search_response(resp: &Value) -> Vec<ShelfDto> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // The unfiltered search wraps every result in its own itemSectionRenderer,
+        // while filtered searches group them in a titled musicShelfRenderer.
+        let mut loose = ShelfDto { title: "Top results".to_owned(), tracks: Vec::new(), cards: Vec::new() };
         for sec in contents {
+            if let Some(items) = sec["itemSectionRenderer"]["contents"].as_array() {
+                for it in items {
+                    push_search_item(it, &mut loose.tracks, &mut loose.cards);
+                }
+                continue;
+            }
             let ms = &sec["musicShelfRenderer"];
             if ms.is_null() {
                 continue;
@@ -311,21 +340,15 @@ pub(crate) fn parse_search_response(resp: &Value) -> Vec<ShelfDto> {
             let mut cards = Vec::new();
             if let Some(items) = ms["contents"].as_array() {
                 for it in items {
-                    if let Some(t) = parse_list_item(it) {
-                        tracks.push(t);
-                    } else if let Some(bid) = it["musicResponsiveListItemRenderer"]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str() {
-                        let cols = it["musicResponsiveListItemRenderer"]["flexColumns"].as_array();
-                        let name = cols.and_then(|c| c.first()).map(|c| runs_text(&c["musicResponsiveListItemFlexColumnRenderer"]["text"])).unwrap_or_default();
-                        let sub = cols.and_then(|c| c.get(1)).map(|c| runs_text(&c["musicResponsiveListItemFlexColumnRenderer"]["text"])).unwrap_or_default();
-                        let thumb_url = best_thumb(&it["musicResponsiveListItemRenderer"]["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]);
-                        let kind = if bid.starts_with("UC") { "artist" } else if bid.starts_with("MPREb_") { "album" } else { "playlist" };
-                        cards.push(CardDto { id: bid.to_owned(), title: name, subtitle: sub, kind: kind.to_owned(), thumb_url });
-                    }
+                    push_search_item(it, &mut tracks, &mut cards);
                 }
             }
             if !tracks.is_empty() || !cards.is_empty() {
                 shelves.push(ShelfDto { title, tracks, cards });
             }
+        }
+        if !loose.tracks.is_empty() || !loose.cards.is_empty() {
+            shelves.push(loose);
         }
     }
 
@@ -673,6 +696,24 @@ mod tests {
         assert_eq!(t.album.as_deref(), Some("Black Holes"));
         assert_eq!(t.duration_sec, Some(240));
         assert_eq!(shelves[0].cards.len(), 1);
+        assert_eq!(shelves[0].cards[0].kind, "artist");
+    }
+
+    #[test]
+    fn parses_unfiltered_search_item_sections() {
+        let text = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+        let section = |item: Value| json!({ "itemSectionRenderer": { "contents": [{ "musicResponsiveListItemRenderer": item }] } });
+        let fixture = json!({ "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+            "sectionListRenderer": { "contents": [
+                section(json!({ "playlistItemData": { "videoId": "vid1" }, "flexColumns": [text("Song One"), text("Singer")] })),
+                section(json!({ "navigationEndpoint": { "browseEndpoint": { "browseId": "UCabc" } }, "flexColumns": [text("Singer"), text("Artist")] })),
+            ] }
+        } } }] } } });
+
+        let shelves = parse_search_response(&fixture);
+
+        assert_eq!(shelves.len(), 1);
+        assert_eq!(shelves[0].tracks[0].id, "vid1");
         assert_eq!(shelves[0].cards[0].kind, "artist");
     }
 

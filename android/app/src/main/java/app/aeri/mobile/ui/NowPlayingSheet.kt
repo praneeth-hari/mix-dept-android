@@ -16,7 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -38,7 +38,8 @@ fun NowPlayingDialog(
     state: UiState,
     vm: MainViewModel,
     onDismiss: () -> Unit,
-    onAddToPlaylist: (Track) -> Unit
+    onAddToPlaylist: (Track) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val track = state.currentTrack ?: return
     val isFavorite = vm.isFavorite(track.id)
@@ -46,6 +47,8 @@ fun NowPlayingDialog(
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var showManualLyrics by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var showSleepTimer by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
@@ -54,7 +57,7 @@ fun NowPlayingDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Surface(
             color = MaterialTheme.colorScheme.background,
@@ -80,17 +83,24 @@ fun NowPlayingDialog(
                         FilterChip(selected = subTab == 1, onClick = { subTab = 1 }, label = { Text("Lyrics") })
                         FilterChip(selected = subTab == 2, onClick = { subTab = 2 }, label = { Text("Queue (${state.queue.size})") })
                     }
-                    if (!track.isLocal) {
-                        IconButton(onClick = {
-                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, "${track.title} - ${track.artist}\nhttps://music.youtube.com/watch?v=${track.id}")
-                            }, "Share Track"))
-                        }) {
-                            Icon(Icons.Default.Share, contentDescription = "Share")
+                    Box {
+                        IconButton(onClick = { showMenu = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Player options")
                         }
-                    } else {
-                        Spacer(Modifier.width(48.dp))
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            PlayerMenuItem("Sleep timer", Icons.Default.Bedtime) { showMenu = false; showSleepTimer = true }
+                            PlayerMenuItem("Equalizer, speed & quality", Icons.Default.Equalizer) { showMenu = false; onOpenSettings() }
+                            if (!track.isLocal) {
+                                PlayerMenuItem("Start radio", Icons.Default.Radio) { showMenu = false; vm.playTrack(track) }
+                                PlayerMenuItem("Share track", Icons.Default.Share) {
+                                    showMenu = false
+                                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, "${track.title} - ${track.artist}\nhttps://music.youtube.com/watch?v=${track.id}")
+                                    }, "Share Track"))
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -143,7 +153,7 @@ fun NowPlayingDialog(
                                     IconButton(onClick = { showManualLyrics = true }) {
                                         Icon(Icons.Default.Search, contentDescription = "Manual lyrics search")
                                     }
-                                    if (state.aiKeyConfigured && state.lyrics != null) {
+                                    if (state.lyrics != null) {
                                         IconButton(onClick = { vm.translateCurrentLyrics() }) {
                                             Icon(Icons.Default.Translate, contentDescription = "Translate lyrics")
                                         }
@@ -324,13 +334,13 @@ fun NowPlayingDialog(
                             if (state.settings.hapticFeedback) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             vm.togglePlayPause()
                         },
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = accent),
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.primary),
                         modifier = Modifier.size(64.dp)
                     ) {
                         Icon(
                             if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                             contentDescription = "Play/Pause",
-                            tint = Color.White,
+                            tint = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.size(36.dp)
                         )
                     }
@@ -371,4 +381,35 @@ fun NowPlayingDialog(
             dismissButton = { TextButton(onClick = { showManualLyrics = false }) { Text("Cancel") } }
         )
     }
+
+    if (showSleepTimer) {
+        AlertDialog(
+            onDismissRequest = { showSleepTimer = false },
+            title = { Text("Sleep timer") },
+            text = {
+                Column {
+                    listOf(15, 30, 60).forEach { mins ->
+                        TextButton(onClick = { vm.startSleepTimer(mins); showSleepTimer = false }) { Text("$mins minutes") }
+                    }
+                    TextButton(onClick = {
+                        if (!state.sleepAtEndOfTrack) vm.toggleEndOfTrackSleepTimer()
+                        showSleepTimer = false
+                    }) { Text("End of this track") }
+                    if (state.sleepTimerRemainingSec != null || state.sleepAtEndOfTrack) {
+                        TextButton(onClick = { vm.cancelSleepTimer(); showSleepTimer = false }) { Text("Turn off timer") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSleepTimer = false }) { Text("Close") } }
+        )
+    }
+}
+
+@Composable
+private fun PlayerMenuItem(label: String, icon: ImageVector, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        leadingIcon = { Icon(icon, contentDescription = null) },
+        onClick = onClick
+    )
 }

@@ -17,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -28,18 +29,23 @@ import app.aeri.mobile.UiState
 import app.aeri.mobile.data.PlaylistSummary
 import coil.compose.AsyncImage
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LibraryScreen(
     state: UiState,
     vm: MainViewModel,
+    subTab: Int, // 0=Playlists, 1=Liked, 2=History, 3=Albums, 4=Artists, 5=Local
+    onSubTabChange: (Int) -> Unit,
+    selectedPlaylistId: Long?,
+    onSelectPlaylist: (Long?) -> Unit,
+    onOpenAi: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     onOpenStats: () -> Unit,
     onRequestLocalPermission: () -> Unit,
     onTrackMore: (Track) -> Unit
 ) {
-    var subTab by remember { mutableIntStateOf(0) } // 0=Playlists, 1=Liked, 2=History, 3=Albums, 4=Artists, 5=Local
-    var selectedPlaylistId by remember { mutableStateOf<Long?>(null) }
     var showCreatePlaylist by remember { mutableStateOf(false) }
     var showImportPlaylist by remember { mutableStateOf(false) }
     var libraryQuery by remember { mutableStateOf("") }
@@ -49,10 +55,10 @@ fun LibraryScreen(
 
     if (selectedPlaylistId != null) {
         PlaylistDetailScreen(
-            playlistId = selectedPlaylistId!!,
+            playlistId = selectedPlaylistId,
             state = state,
             vm = vm,
-            onBack = { selectedPlaylistId = null },
+            onBack = { onSelectPlaylist(null) },
             onTrackMore = onTrackMore
         )
         return
@@ -68,16 +74,22 @@ fun LibraryScreen(
         ) {
             Text("Library", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Row {
-                IconButton(onClick = onOpenStats) {
-                    Icon(Icons.Default.BarChart, contentDescription = "Listening Stats")
-                }
-                IconButton(onClick = { showImportPlaylist = true }) {
-                    Icon(Icons.Default.FileOpen, contentDescription = "Import Playlist")
-                }
                 IconButton(onClick = { showCreatePlaylist = true }) {
                     Icon(Icons.Default.Add, contentDescription = "New Playlist")
                 }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Default.Settings, contentDescription = "Settings")
+                }
             }
+        }
+
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item { LibraryAction("Stats & Recap", Icons.Default.BarChart, onOpenStats) }
+            item { LibraryAction("Import playlist", Icons.Default.FileOpen) { showImportPlaylist = true } }
+            item { LibraryAction("AI Assistant", Icons.Default.AutoAwesome, onOpenAi) }
         }
 
         OutlinedTextField(
@@ -96,14 +108,14 @@ fun LibraryScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
         )
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            itemsIndexed(tabs) { index, label ->
+            tabs.forEachIndexed { index, label ->
                 FilterChip(
                     selected = subTab == index,
-                    onClick = { subTab = index; multiSelect = false; selectedIds = emptySet() },
+                    onClick = { onSubTabChange(index); multiSelect = false; selectedIds = emptySet() },
                     label = { Text(label) }
                 )
             }
@@ -127,7 +139,7 @@ fun LibraryScreen(
                 } else {
                     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                         items(filtered, key = { it.id }) { pl ->
-                            PlaylistRow(pl = pl, onClick = { selectedPlaylistId = pl.id })
+                            PlaylistRow(pl = pl, onClick = { onSelectPlaylist(pl.id) })
                         }
                     }
                 }
@@ -163,6 +175,9 @@ fun LibraryScreen(
                         }
                     }
                 }
+                if (list.isEmpty()) {
+                    EmptyState(Icons.Default.FavoriteBorder, if (libraryQuery.isBlank()) "Songs you like appear here. Tap the heart in the player or a song's options menu." else "No liked songs match your filter")
+                }
                 LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                     items(list, key = { it.id }) { t ->
                         TrackRowItem(
@@ -196,6 +211,9 @@ fun LibraryScreen(
                         TextButton(onClick = { vm.clearListeningHistory() }) { Text("Clear History") }
                     }
                 }
+                if (list.isEmpty()) {
+                    EmptyState(Icons.Default.History, if (libraryQuery.isBlank()) "Songs you play appear here" else "No history matches your filter")
+                }
                 LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                     itemsIndexed(list) { _, item ->
                         TrackRowItem(
@@ -213,9 +231,7 @@ fun LibraryScreen(
                     libraryQuery.isBlank() || it.title.contains(libraryQuery, ignoreCase = true)
                 }
                 if (albums.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("No saved albums yet", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
-                    }
+                    EmptyState(Icons.Default.Album, if (libraryQuery.isBlank()) "No saved albums yet. Open an album and tap Save." else "No albums match your filter")
                 } else {
                     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                         items(albums, key = { it.id }) { alb ->
@@ -241,9 +257,7 @@ fun LibraryScreen(
                     libraryQuery.isBlank() || it.name.contains(libraryQuery, ignoreCase = true)
                 }
                 if (artists.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("No followed artists yet", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
-                    }
+                    EmptyState(Icons.Default.Person, if (libraryQuery.isBlank()) "No followed artists yet. Open an artist and tap Follow." else "No artists match your filter")
                 } else {
                     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                         items(artists, key = { it.id }) { art ->
@@ -288,6 +302,9 @@ fun LibraryScreen(
                         Text("${local.size} local files", style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { vm.scanLocalMusic() }) { Text("Rescan") }
                     }
+                    if (local.isEmpty()) {
+                        EmptyState(Icons.Default.Folder, if (libraryQuery.isBlank()) "No audio files found on this device" else "No local files match your filter")
+                    }
                     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                         items(local, key = { it.id }) { t ->
                             TrackRowItem(
@@ -323,6 +340,15 @@ fun LibraryScreen(
             }
         )
     }
+}
+
+@Composable
+private fun LibraryAction(label: String, icon: ImageVector, onClick: () -> Unit) {
+    AssistChip(
+        onClick = onClick,
+        label = { Text(label) },
+        leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) }
+    )
 }
 
 @Composable

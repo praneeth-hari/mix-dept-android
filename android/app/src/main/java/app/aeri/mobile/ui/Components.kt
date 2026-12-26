@@ -21,6 +21,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -39,6 +42,12 @@ import coil.request.SuccessResult
 val AeriRed = Color(0xFFFF4E45)
 val DarkBg = Color(0xFF0D0D0F)
 val DarkSurface = Color(0xFF1A1A1F)
+private val DarkSurfaceHigh = Color(0xFF26262D)
+private val BrandContainerDark = Color(0xFF5C2320)
+private val BrandContainerLight = Color(0xFFFFDAD6)
+
+/** Black or white, whichever contrasts better with an album-art accent. */
+private fun readableOn(color: Color): Color = if (color.luminance() > 0.18f) Color.Black else Color.White
 
 @Composable
 fun AeriTheme(
@@ -58,13 +67,24 @@ fun AeriTheme(
         }
         dark -> darkColorScheme(
             primary = accentOverride ?: AeriRed,
+            onPrimary = readableOn(accentOverride ?: AeriRed),
+            secondaryContainer = BrandContainerDark,
+            onSecondaryContainer = Color.White,
+            surfaceVariant = DarkSurfaceHigh,
+            surfaceContainer = DarkSurface,
+            surfaceContainerHigh = DarkSurfaceHigh,
+            surfaceContainerHighest = DarkSurfaceHigh,
+            surfaceContainerLow = DarkSurface,
             background = DarkBg,
             surface = DarkSurface,
             onBackground = Color.White,
             onSurface = Color.White
         )
         else -> lightColorScheme(
-            primary = accentOverride ?: AeriRed
+            primary = accentOverride ?: AeriRed,
+            onPrimary = readableOn(accentOverride ?: AeriRed),
+            secondaryContainer = BrandContainerLight,
+            onSecondaryContainer = Color(0xFF410002)
         )
     }
     MaterialTheme(colorScheme = baseScheme, content = content)
@@ -104,6 +124,7 @@ fun MediaCardItem(
     title: String,
     subtitle: String,
     thumbUrl: String,
+    onMoreClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     Column(
@@ -111,6 +132,7 @@ fun MediaCardItem(
             .width(140.dp)
             .clickable(onClick = onClick)
     ) {
+        Box {
         AsyncImage(
             model = thumbUrl,
             contentDescription = title,
@@ -120,6 +142,17 @@ fun MediaCardItem(
                 .clip(RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.surface)
         )
+            if (onMoreClick != null) {
+                IconButton(onClick = onMoreClick, modifier = Modifier.align(Alignment.TopEnd)) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = "Options for $title",
+                        tint = Color.White,
+                        modifier = Modifier.background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(6.dp))
         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         Text(
@@ -129,6 +162,29 @@ fun MediaCardItem(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
         )
+    }
+}
+
+/** Centered icon, message and optional action for screens with nothing to list. */
+@Composable
+fun EmptyState(
+    icon: ImageVector,
+    message: String,
+    actionLabel: String? = null,
+    onAction: () -> Unit = {}
+) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+        Spacer(Modifier.height(12.dp))
+        Text(message, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+        if (actionLabel != null) {
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onAction) { Text(actionLabel) }
+        }
     }
 }
 
