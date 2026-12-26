@@ -12,6 +12,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -24,6 +27,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -34,9 +38,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
@@ -61,6 +67,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -112,11 +119,16 @@ import app.aeri.mobile.ui.screens.RecapStory
 import app.aeri.mobile.ui.screens.SearchScreen
 import app.aeri.mobile.ui.screens.SettingsGroupScreen
 import app.aeri.mobile.ui.screens.SettingsScreen
+import app.aeri.mobile.ui.theme.ArtworkBackdrop
+import app.aeri.mobile.ui.theme.LocalGlassScene
 import app.aeri.mobile.ui.theme.Mix
 import app.aeri.mobile.ui.theme.MixTheme
 import app.aeri.mobile.ui.theme.Motion
 import app.aeri.mobile.ui.theme.Radius
+import app.aeri.mobile.ui.theme.glassScene
+import app.aeri.mobile.ui.theme.liquidGlass
 import app.aeri.mobile.ui.theme.rememberArtworkMood
+import app.aeri.mobile.ui.theme.rememberGlassScene
 import kotlinx.coroutines.launch
 
 @Composable
@@ -125,7 +137,8 @@ fun rememberMessages(): Messages {
     return remember { (context.applicationContext as MixDeptApp).messages }
 }
 
-private val NavHeight = 60.dp
+private val NavHeight = 64.dp
+private val NavGap = 8.dp
 
 @Composable
 fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
@@ -193,7 +206,7 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
         ) {
             val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             val hasTrack = playing.track != null
-            val bottomSpace = NavHeight + systemBar + if (hasTrack) MiniPlayerHeight + 8.dp else 0.dp
+            val bottomSpace = NavHeight + NavGap + systemBar + if (hasTrack) MiniPlayerHeight + 8.dp else 0.dp
             val snackbars = remember { SnackbarHostState() }
             val messages = rememberMessages()
             val focus = LocalFocusManager.current
@@ -227,13 +240,23 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
                     // While something covers the app, screen readers must not wander behind it.
                     if (covered || recap != null || signingIn) Modifier.fillMaxSize().graphicsLayer { alpha = 0f }.clearAndSetSemantics {} else Modifier.fillMaxSize()
                 ) {
-                    CompositionLocalProvider(LocalBottomSpace provides bottomSpace) { Screens(nav, settings.hiddenHomeSections, settings) }
-                    Column(
-                        Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .background(Brush.verticalGradient(0f to Color.Transparent, 0.4f to Mix.colors.background.copy(alpha = 0.97f), 1f to Mix.colors.background))
-                    ) {
-                        if (hasTrack) MiniPlayer(playing, player, { playerOpen = true }, Modifier.displayCutoutPadding().padding(horizontal = 8.dp).padding(bottom = 4.dp))
-                        BottomNav(nav)
+                    val scene = rememberGlassScene(settings.glassEffects)
+                    Box(Modifier.fillMaxSize().glassScene(scene)) {
+                        // The whole app takes on a little of the current cover's color.
+                        if (settings.artworkBackdrop) ArtworkBackdrop(mood, strength = 0.8f, alive = false)
+                        else Box(Modifier.fillMaxSize().background(Mix.colors.background))
+                        CompositionLocalProvider(LocalBottomSpace provides bottomSpace) { Screens(nav, settings.hiddenHomeSections, settings) }
+                    }
+                    CompositionLocalProvider(LocalGlassScene provides scene) {
+                        Column(
+                            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                                .background(Brush.verticalGradient(0f to Color.Transparent, 1f to Mix.colors.background.copy(alpha = 0.85f)))
+                                .navigationBarsPadding().displayCutoutPadding().padding(horizontal = 12.dp).padding(bottom = NavGap),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            if (hasTrack) MiniPlayer(playing, player, { playerOpen = true }, Modifier.widthIn(max = 480.dp).padding(horizontal = 14.dp).padding(bottom = 8.dp))
+                            BottomNav(nav)
+                        }
                     }
                 }
 
@@ -323,17 +346,21 @@ private fun icon(tab: Tab): ImageVector = when (tab) {
 
 @Composable
 private fun BottomNav(nav: Navigator) {
-    Row(Modifier.fillMaxWidth().navigationBarsPadding().height(NavHeight), verticalAlignment = Alignment.CenterVertically) {
-        Tab.entries.forEach { tab ->
-            val on = tab == nav.state.tab
-            val tint = if (on) Mix.colors.accent else Mix.colors.secondary
-            Column(
-                Modifier.weight(1f).height(NavHeight).semantics { selected = on }.pressable({ nav.select(tab) }, scale = 0.96f, role = Role.Tab),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
-            ) {
-                Icon(icon(tab), null, tint = tint, modifier = Modifier.size(25.dp))
-                Text(tab.label, style = Mix.type.labelMedium, color = if (on) Mix.colors.text else Mix.colors.secondary)
+    BoxWithConstraints(Modifier.widthIn(max = 520.dp).fillMaxWidth().height(NavHeight).liquidGlass(LocalGlassScene.current)) {
+        val width = maxWidth / Tab.entries.size
+        val place by animateDpAsState(width * nav.state.tab.ordinal, if (Mix.reducedMotion) snap() else spring(0.8f, 420f), label = "tab")
+        Box(Modifier.offset(x = place).size(width, NavHeight).padding(5.dp).clip(Radius.pill).background(Mix.colors.text.copy(alpha = 0.10f)))
+        Row(Modifier.fillMaxSize()) {
+            Tab.entries.forEach { tab ->
+                val on = tab == nav.state.tab
+                Column(
+                    Modifier.weight(1f).height(NavHeight).semantics { selected = on }.pressable({ nav.select(tab) }, shape = Radius.pill, scale = 0.96f, role = Role.Tab),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+                ) {
+                    Icon(icon(tab), null, tint = if (on) Mix.colors.accent else Mix.colors.text, modifier = Modifier.size(24.dp))
+                    Text(tab.label, style = Mix.type.labelMedium, color = Mix.colors.text)
+                }
             }
         }
     }

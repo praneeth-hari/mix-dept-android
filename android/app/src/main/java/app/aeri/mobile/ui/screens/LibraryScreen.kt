@@ -110,6 +110,9 @@ enum class LibraryTab(val label: String) {
     PLAYLISTS("Playlists"), LIKED("Liked"), HISTORY("History"), ALBUMS("Albums"), ARTISTS("Artists"), LOCAL("On this phone")
 }
 
+/** Marks a queue that was started from the liked songs. */
+const val LIKED_SOURCE = "liked"
+
 /** Lets another screen choose which part of the library opens next. */
 object LibraryTabs {
     var wanted: LibraryTab? by mutableStateOf(null)
@@ -160,7 +163,7 @@ fun LibraryScreen() {
             LibraryTab.PLAYLISTS -> PlaylistList(query) { creating = true }
             LibraryTab.LIKED -> {
                 val liked by actions.library.favorites.collectAsStateWithLifecycle()
-                TrackCollection(liked, query, Icons.Rounded.FavoriteBorder, "No liked songs yet", "Tap the heart on any song to keep it here.", "Remove from Liked", actions.library::unlikeAll)
+                TrackCollection(liked, query, Icons.Rounded.FavoriteBorder, "No liked songs yet", "Tap the heart on any song to keep it here.", "Remove from Liked", actions.library::unlikeAll, PlayingFrom(LIKED_SOURCE, "library", "Liked songs"))
             }
             LibraryTab.HISTORY -> HistoryList(query)
             LibraryTab.ALBUMS -> {
@@ -264,6 +267,7 @@ private fun TrackCollection(
     emptyBody: String,
     removeLabel: String?,
     onRemove: (List<Track>) -> Unit,
+    from: PlayingFrom? = null,
     extraAction: @Composable () -> Unit = {}
 ) {
     val actions = LocalActions.current
@@ -286,15 +290,15 @@ private fun TrackCollection(
                 extraAction()
                 MixIconButton(Icons.Rounded.Sort, "Sort: ${sort.label}", { sorting = true })
                 MixIconButton(Icons.Rounded.Checklist, "Select songs", { selected = emptySet() })
-                MixIconButton(Icons.Rounded.Shuffle, "Shuffle all", { actions.player.playAll(shown, shuffle = true) })
-                MixIconButton(Icons.Rounded.PlayArrow, "Play all", { actions.player.playAll(shown) }, active = true, size = 28.dp)
+                MixIconButton(Icons.Rounded.Shuffle, "Shuffle all", { actions.player.playAll(shown, shuffle = true, from = from) })
+                MixIconButton(Icons.Rounded.PlayArrow, "Play all", { actions.player.playAll(shown, from = from) }, active = true, size = 28.dp)
             }
         }
         items(shown, key = { it.id }) { t ->
             val ids = selected
             TrackRow(
                 t,
-                { if (ids == null) actions.player.play(t, shown) else selected = if (t.id in ids) ids - t.id else ids + t.id },
+                { if (ids == null) actions.player.play(t, shown, from = from) else selected = if (t.id in ids) ids - t.id else ids + t.id },
                 selected = ids?.contains(t.id),
                 onLongClick = { selected = (ids ?: emptySet()) + t.id },
                 menuContext = removeLabel?.let { TrackMenuContext(it) { onRemove(listOf(t)) } }

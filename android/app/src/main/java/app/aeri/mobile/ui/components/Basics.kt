@@ -7,7 +7,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -76,6 +75,7 @@ import app.aeri.mobile.ui.theme.Mix
 import app.aeri.mobile.ui.theme.Motion
 import app.aeri.mobile.ui.theme.Radius
 import app.aeri.mobile.ui.theme.artworkUrl
+import app.aeri.mobile.ui.theme.glassRim
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 
@@ -155,7 +155,7 @@ fun GlassPanel(
 ) {
     val colors = Mix.colors
     Box(
-        modifier.clip(shape).background(colors.glass).border(BorderStroke(1.dp, colors.hairline), shape),
+        modifier.clip(shape).background(colors.glass).border(glassRim(), shape),
         content = content
     )
 }
@@ -174,12 +174,13 @@ fun MixChip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modi
             Modifier
                 .height(36.dp)
                 .clip(Radius.pill)
-                .background(if (selected) colors.text else colors.fill)
+                .background(if (selected) colors.accent else colors.fill)
+                .then(if (selected) Modifier else Modifier.border(glassRim(), Radius.pill))
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            val tint = if (selected) colors.background else colors.text
+            val tint = if (selected) colors.onAccent else colors.text
             if (icon != null) Icon(icon, null, tint = tint, modifier = Modifier.size(16.dp))
             Text(text, style = Mix.type.titleSmall, color = tint, maxLines = 1)
         }
@@ -215,6 +216,7 @@ fun PillButton(
             .graphicsLayer { alpha = if (enabled) 1f else 0.4f }
             .pressable(onClick, shape = Radius.pill, enabled = enabled, scale = 0.96f)
             .background(background)
+            .then(if (style == PillStyle.ACCENT) Modifier else Modifier.border(glassRim(), Radius.pill))
             .heightIn(min = 48.dp)
             .padding(horizontal = 20.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -263,8 +265,8 @@ fun SectionHeader(title: String, modifier: Modifier = Modifier, subtitle: String
             if (subtitle != null) Text(subtitle, style = Mix.type.labelMedium, color = Mix.colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 title,
-                style = Mix.type.titleLarge,
-                color = Mix.colors.text,
+                // Fades like light falling across it, but stays readable to the last letter.
+                style = Mix.type.titleLarge.copy(brush = Brush.horizontalGradient(0.4f to Mix.colors.text, 1f to Mix.colors.secondary)),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.semantics { heading() }

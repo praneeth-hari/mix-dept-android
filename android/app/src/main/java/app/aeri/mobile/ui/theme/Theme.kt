@@ -53,9 +53,8 @@ data class MixColors(
     val onAccent: Color,
     val isDark: Boolean
 ) {
-    /** Translucent panel that lets artwork show through without hurting legibility. */
-    val glass: Color get() = surface.copy(alpha = if (isDark) 0.72f else 0.80f)
-    val hairline: Color get() = text.copy(alpha = 0.08f)
+    /** A clear panel that takes on the color of what is behind it. */
+    val glass: Color get() = if (isDark) text.copy(alpha = 0.08f) else surface.copy(alpha = 0.62f)
     val fill: Color get() = text.copy(alpha = 0.07f)
 }
 

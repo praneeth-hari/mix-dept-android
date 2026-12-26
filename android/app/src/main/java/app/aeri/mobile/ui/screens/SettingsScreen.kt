@@ -251,6 +251,11 @@ private fun Appearance(s: AppSettings) {
         }
         SettingRow("Enter a color code", "#%06X".format(s.customAccent and 0xFFFFFF), { typing = true })
     }
+    val canBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    SwitchRow(
+        "Glass effects", if (canBlur) "See-through bottom bar and mini player. Turn off if scrolling is not smooth." else "Needs Android 12 or later",
+        s.glassEffects && canBlur, { v -> set { it.setGlassEffects(v) } }, enabled = canBlur
+    )
     ChoiceRow("Motion", MotionPreference.entries, s.motion, { it.label }, "Reduced turns off moving backgrounds and most animation") { v -> set { it.setMotion(v) } }
     if (typing) {
         var text by remember { mutableStateOf("") }
@@ -266,7 +271,7 @@ private fun Appearance(s: AppSettings) {
 private fun PlayerSettings(s: AppSettings) {
     val set = LocalActions.current.library::updateSettings
     ChoiceRow("Now Playing layout", PlayerLayout.entries, s.playerLayout, { it.label }, "Immersive uses edge-to-edge cover art") { v -> set { it.setPlayerLayout(v) } }
-    SwitchRow("Artwork backdrop", "Blurs the cover behind the player", s.artworkBackdrop, { v -> set { it.setArtworkBackdrop(v) } })
+    SwitchRow("Artwork backdrop", "Colors the app and the player with the current cover", s.artworkBackdrop, { v -> set { it.setArtworkBackdrop(v) } })
     val canAnimate = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     SwitchRow(
         "Moving light", if (canAnimate) "Slow color behind the cover while music plays. Uses more battery." else "Needs Android 13 or later",

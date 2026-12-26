@@ -69,6 +69,7 @@ data class AppSettings(
     val motion: MotionPreference = MotionPreference.SYSTEM,
     val artworkBackdrop: Boolean = true,
     val animatedBackdrop: Boolean = true,
+    val glassEffects: Boolean = true,
     val compactMode: Boolean = false,
     val hapticFeedback: Boolean = true,
     val playerLayout: PlayerLayout = PlayerLayout.STANDARD,
@@ -139,6 +140,7 @@ class SettingsDataStore(private val context: Context) {
         val MOTION = stringPreferencesKey("motion")
         val ARTWORK_BACKDROP = booleanPreferencesKey("artwork_backdrop")
         val ANIMATED_BACKDROP = booleanPreferencesKey("animated_backdrop")
+        val GLASS_EFFECTS = booleanPreferencesKey("glass_effects")
         val HIDDEN_HOME_SECTIONS = stringSetPreferencesKey("hidden_home_sections")
         val CONTENT_COUNTRY = stringPreferencesKey("content_country")
         val AUTOPLAY = booleanPreferencesKey("autoplay")
@@ -177,6 +179,7 @@ class SettingsDataStore(private val context: Context) {
             motion = enumOrDefault(p[Keys.MOTION], MotionPreference.SYSTEM),
             artworkBackdrop = p[Keys.ARTWORK_BACKDROP] ?: true,
             animatedBackdrop = p[Keys.ANIMATED_BACKDROP] ?: true,
+            glassEffects = p[Keys.GLASS_EFFECTS] ?: true,
             compactMode = p[Keys.COMPACT_MODE] ?: false,
             hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
             playerLayout = enumOrDefault(p[Keys.PLAYER_LAYOUT], PlayerLayout.STANDARD),
@@ -233,6 +236,7 @@ class SettingsDataStore(private val context: Context) {
         fun setMotion(v: MotionPreference) { prefs[Keys.MOTION] = v.name }
         fun setArtworkBackdrop(v: Boolean) { prefs[Keys.ARTWORK_BACKDROP] = v }
         fun setAnimatedBackdrop(v: Boolean) { prefs[Keys.ANIMATED_BACKDROP] = v }
+        fun setGlassEffects(v: Boolean) { prefs[Keys.GLASS_EFFECTS] = v }
         fun setHomeSectionHidden(id: String, hidden: Boolean) {
             val current = prefs[Keys.HIDDEN_HOME_SECTIONS] ?: emptySet()
             prefs[Keys.HIDDEN_HOME_SECTIONS] = if (hidden) current + id else current - id

@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +22,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,6 +65,8 @@ val LocalBottomSpace = staticCompositionLocalOf { 0.dp }
 
 /** Sections the listener can hide in Settings, in the order they appear. */
 enum class HomeSection(val id: String, val label: String) {
+    QUICK("quick", "Shortcuts"),
+    RELEASE("release", "New release card"),
     RECENT("recent", "Recently played"),
     LISTEN_AGAIN("listen_again", "Listen again"),
     MIXES("mixes", "Your mixes"),
@@ -107,6 +109,13 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
     val frequent = actions.library.frequent.collectAsStateWithLifecycle().value.filterNot { it.track.id in hiddenSongs }
     val mixes by actions.library.mixes.collectAsStateWithLifecycle()
     val artists by actions.library.artists.collectAsStateWithLifecycle()
+    val liked by actions.library.favoriteIds.collectAsStateWithLifecycle()
+    val playlists by actions.library.playlists.collectAsStateWithLifecycle()
+    val albums by actions.library.albums.collectAsStateWithLifecycle()
+    val picks = remember(liked.isEmpty(), playlists, albums, recent) { quickPicks(liked.isNotEmpty(), playlists, albums, recent.map { it.track }) }
+    val release = remember(explore, artists) {
+        pickRelease(explore.dataOrNull?.shelves.orEmpty().firstOrNull { it.title.startsWith("New albums") }?.cards.orEmpty(), artists)
+    }
     val list = rememberLazyListState()
     KeepAtTop(list)
     LaunchedEffect(reselected) { if (reselected > 0) list.animateScrollToItem(0) }
@@ -126,19 +135,15 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
                 color = Mix.colors.text,
                 modifier = Modifier.weight(1f).semantics { heading() }
             )
+            MixIconButton(Icons.Rounded.AutoAwesome, "Ask AI", actions.showAi)
             MixIconButton(Icons.Rounded.Search, "Search", { actions.nav.jumpTo(Tab.SEARCH) })
             MixIconButton(Icons.Rounded.Settings, "Settings", { actions.nav.open(Route.Settings) })
         }
         PullToRefreshBox(refreshing, { actions.catalog.refreshHome() }, Modifier.weight(1f)) {
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = pagePadding(LocalBottomSpace.current)) {
-                item(key = "shortcuts") {
+                item(key = "chips") {
                     ChipRow {
-                        MixChip("Ask AI", false, actions.showAi, icon = Icons.Rounded.AutoAwesome)
-                        MixChip("Insights & recap", false, { actions.nav.open(Route.Insights) }, icon = Icons.Rounded.BarChart)
-                    }
-                }
-                if (chips.isNotEmpty()) item(key = "chips") {
-                    ChipRow {
+                        MixChip("All", chip.isEmpty(), { if (chip.isNotEmpty()) actions.catalog.loadHome("") })
                         chips.forEach { c ->
                             // Tapping the selected mood again returns to the normal Home.
                             val selected = c.params == chip
@@ -146,6 +151,8 @@ fun HomeScreen(hidden: Set<String>, reselected: Int) {
                         }
                     }
                 }
+                if (shown(HomeSection.QUICK) && picks.isNotEmpty()) item(key = "quick") { QuickPicks(picks) }
+                release?.takeIf { shown(HomeSection.RELEASE) }?.let { (card, artist) -> item(key = "release") { ReleaseCard(card, artist) } }
                 if (shown(HomeSection.RECENT) && recent.isNotEmpty()) item(key = "recent") {
                     val tracks = recent.map { it.track }.take(16)
                     SectionHeader("Recently played", action = "History", onAction = {

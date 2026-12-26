@@ -14,6 +14,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import app.aeri.mobile.Card
 import app.aeri.mobile.LyricsData
 import app.aeri.mobile.PlaybackService
 import app.aeri.mobile.RustCore
@@ -266,6 +267,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun playAll(tracks: List<Track>, shuffle: Boolean = false, from: PlayingFrom? = null) {
         if (tracks.isNotEmpty()) play(if (shuffle) tracks.random() else tracks.first(), tracks, shuffle, from)
+    }
+
+    /** The album or playlist whose songs are being fetched. */
+    val openingPage = MutableStateFlow<String?>(null)
+
+    /** Plays an album or playlist without opening its page first. */
+    fun playPage(card: Card) {
+        if (openingPage.value == card.id) return
+        openingPage.value = card.id
+        viewModelScope.launch {
+            try {
+                val blocked = app.settings.settings.first()
+                val tracks = RustCore.browse(card.id, card.params).tracks.filterNot { t -> blocked.hiddenSongs.any { it.id == t.id } }
+                // Something else may have been started from another card meanwhile.
+                if (openingPage.value != card.id) return@launch
+                if (tracks.isEmpty()) messages.show("There are no songs to play here.")
+                else playAll(tracks, from = PlayingFrom(card.id, card.kind, card.title))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                messages.show(friendlyError(e))
+            } finally {
+                if (openingPage.value == card.id) openingPage.value = null
+            }
+        }
     }
 
     /** Plays a shared link at once. The playback service names an unknown song when it knows more. */

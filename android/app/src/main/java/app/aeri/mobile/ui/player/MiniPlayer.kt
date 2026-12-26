@@ -35,16 +35,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.state.PlayerState
 import app.aeri.mobile.state.PlayerViewModel
 import app.aeri.mobile.ui.components.Artwork
-import app.aeri.mobile.ui.components.GlassPanel
 import app.aeri.mobile.ui.components.MixIconButton
 import app.aeri.mobile.ui.components.pressable
+import app.aeri.mobile.ui.theme.LocalGlassScene
 import app.aeri.mobile.ui.theme.Mix
 import app.aeri.mobile.ui.theme.Motion
 import app.aeri.mobile.ui.theme.Radius
+import app.aeri.mobile.ui.theme.liquidGlass
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-val MiniPlayerHeight = 64.dp
+val MiniPlayerHeight = 60.dp
 
 /** Tap or swipe up to open the player; swipe sideways to change track. */
 @Composable
@@ -53,8 +54,7 @@ fun MiniPlayer(state: PlayerState, player: PlayerViewModel, onExpand: () -> Unit
     val colors = Mix.colors
     val scope = rememberCoroutineScope()
     val shift = remember { Animatable(0f) }
-    GlassPanel(modifier.fillMaxWidth().height(MiniPlayerHeight), Radius.player) {
-        Box(Modifier.fillMaxWidth().height(MiniPlayerHeight).background(colors.menu.copy(alpha = 0.93f)))
+    Box(modifier.fillMaxWidth().height(MiniPlayerHeight).liquidGlass(LocalGlassScene.current)) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -83,8 +83,8 @@ fun MiniPlayer(state: PlayerState, player: PlayerViewModel, onExpand: () -> Unit
                     }
                 }
                 .semantics { contentDescription = "Open player" }
-                .pressable(onExpand, shape = Radius.player, scale = 0.985f)
-                .padding(start = 8.dp, end = 4.dp),
+                .pressable(onExpand, shape = Radius.pill, scale = 0.985f)
+                .padding(start = 16.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -94,7 +94,7 @@ fun MiniPlayer(state: PlayerState, player: PlayerViewModel, onExpand: () -> Unit
                 },
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Artwork(track.thumbUrl, Modifier.size(46.dp), px = 160, shape = Radius.art)
+                Artwork(track.thumbUrl, Modifier.size(42.dp), px = 160, shape = Radius.art)
                 Column(Modifier.padding(horizontal = 12.dp)) {
                     Text(track.title, style = Mix.type.titleSmall, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(track.artist, style = Mix.type.bodySmall, color = colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -103,7 +103,7 @@ fun MiniPlayer(state: PlayerState, player: PlayerViewModel, onExpand: () -> Unit
             PlayPause(state, player::togglePlay)
             MixIconButton(Icons.Rounded.SkipNext, "Next song", player::next, enabled = state.upcoming.isNotEmpty(), size = 28.dp)
         }
-        MiniProgress(player, Modifier.align(Alignment.BottomStart).padding(horizontal = 18.dp))
+        MiniProgress(player, Modifier.align(Alignment.BottomStart).padding(horizontal = 30.dp))
     }
 }
 

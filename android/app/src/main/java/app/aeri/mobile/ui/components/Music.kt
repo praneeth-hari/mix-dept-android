@@ -98,7 +98,7 @@ fun formatLength(seconds: Int): String {
 
 /** Bars that dance on the song that is playing and rest when it is paused. */
 @Composable
-private fun PlayingBars(color: Color, modifier: Modifier = Modifier) {
+internal fun PlayingBars(color: Color, modifier: Modifier = Modifier) {
     val moving = LocalMusicMoving.current && !Mix.reducedMotion
     val heights: List<State<Float>> = if (moving) {
         val beat = rememberInfiniteTransition(label = "bars")
