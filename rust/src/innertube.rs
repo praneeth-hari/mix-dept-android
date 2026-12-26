@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub const ORIGIN: &str = "https://www.youtube.com";
 pub const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 pub const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
@@ -78,6 +79,7 @@ fn loudness(resp: &Value, format: &Value) -> Option<f32> {
 
 async fn player_with(
     http: &reqwest::Client,
+    origin: &str,
     video_id: &str,
     visitor_data: &str,
     client: &Client,
@@ -103,12 +105,12 @@ async fn player_with(
     });
 
     let resp: Value = http
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .post(format!("{origin}/youtubei/v1/player?prettyPrint=false"))
         .header("User-Agent", client.ua)
         .header("X-YouTube-Client-Name", client.id)
         .header("X-YouTube-Client-Version", client.version)
         .header("X-Goog-Visitor-Id", visitor_data)
-        .header("Origin", "https://www.youtube.com")
+        .header("Origin", ORIGIN)
         .timeout(Duration::from_secs(10))
         .json(&body)
         .send()
@@ -184,26 +186,19 @@ fn pick_audio(resp: &Value, client: &Client, quality: &str) -> Option<ResolvedSt
     None
 }
 
-pub async fn resolve_audio(
-    http: &reqwest::Client,
-    video_id: &str,
-    visitor_data: &str,
-) -> anyhow::Result<ResolvedStream> {
-    resolve_audio_with_quality(http, video_id, visitor_data, "auto").await
-}
-
 pub async fn resolve_audio_with_quality(
     http: &reqwest::Client,
+    origin: &str,
     video_id: &str,
     visitor_data: &str,
     quality: &str,
 ) -> anyhow::Result<ResolvedStream> {
-    match player_with(http, video_id, visitor_data, &VISIONOS).await {
+    match player_with(http, origin, video_id, visitor_data, &VISIONOS).await {
         Ok(resp) => pick_audio(&resp, &VISIONOS, quality)
             .ok_or_else(|| anyhow::anyhow!("No audio stream in visionOS response")),
         Err(vision_err) => {
             // Fallback to iOS Producer (handles Made for Kids tracks).
-            if let Ok(resp) = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await {
+            if let Ok(resp) = player_with(http, origin, video_id, visitor_data, &IOS_PRODUCER).await {
                 if let Some(stream) = pick_audio(&resp, &IOS_PRODUCER, quality) {
                     return Ok(stream);
                 }

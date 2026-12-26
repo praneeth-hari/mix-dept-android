@@ -25,6 +25,8 @@ import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
@@ -55,6 +57,7 @@ class PlaybackService : MediaLibraryService() {
     private var retryJob: Job? = null
     private var preloadJob: Job? = null
     private var retryAttempt = 0
+    private val refusals = RefusalCounter()
     private val audioEffects = AudioEffectsManager()
     private lateinit var settingsStore: SettingsDataStore
     private lateinit var libraryRepository: LibraryRepository
@@ -134,8 +137,16 @@ class PlaybackService : MediaLibraryService() {
 
         val hybridDataSourceFactory = DefaultDataSource.Factory(this, cacheFactory)
 
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+                if (PlaybackPolicy.mayRepeatRequest(findHttpError(info.exception)?.responseCode)) super.getRetryDelayMsFor(info)
+                else C.TIME_UNSET
+        }
+
         val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(hybridDataSourceFactory))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(hybridDataSourceFactory).setLoadErrorHandlingPolicy(loadErrorPolicy)
+            )
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -184,6 +195,17 @@ class PlaybackService : MediaLibraryService() {
                 )
             }
 
+            // A shared song gets its real name while it is already loaded.
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                val md = player.currentMediaItem?.mediaMetadata
+                AeriWidgetProvider.pushState(
+                    this@PlaybackService,
+                    md?.title?.toString(),
+                    md?.artist?.toString(),
+                    player.isPlaying
+                )
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 retryJob?.cancel()
                 retryAttempt = 0
@@ -228,18 +250,24 @@ class PlaybackService : MediaLibraryService() {
                 val videoId = currentItem.mediaId
                 val cached = if (videoId.isNotEmpty()) RustCore.getCachedStream(videoId) else null
                 val alreadyHls = currentItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8
-                val httpStatus = findHttpStatusCode(error)
+                val httpError = findHttpError(error)
+                val httpStatus = httpError?.responseCode
+                val refused = httpStatus == 403
                 val isNetworkIo = hasCause<HttpDataSource.HttpDataSourceException>(error) ||
                     hasCause<IOException>(error)
+
+                val attempt = if (refused) refusals.next(videoId, player.currentPosition) else retryAttempt
 
                 val action = PlaybackPolicy.classifyPlaybackError(
                     isHlsCached = cached?.isHls == true,
                     alreadyHls = alreadyHls,
                     httpStatusCode = httpStatus,
                     isNetworkIo = isNetworkIo,
-                    attempt = retryAttempt,
+                    attempt = attempt,
                     isWifiOnlyBlocked = hasCause<WifiOnlyBlockedException>(error)
                 )
+
+                if (refused) RustCore.onStreamRefused(httpError?.dataSpec?.uri?.toString(), videoId)
 
                 when (action) {
                     PlaybackFailureAction.SWITCH_TO_HLS -> {
@@ -255,12 +283,13 @@ class PlaybackService : MediaLibraryService() {
                     }
                     PlaybackFailureAction.RETRY_WITH_INVALIDATION -> {
                         if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
-                        scheduleRetry(player)
+                        scheduleRetry(player, attempt, resume = !refused)
                     }
                     PlaybackFailureAction.RETRY_TRANSIENT -> {
                         scheduleRetry(player)
                     }
                     PlaybackFailureAction.FATAL -> {
+                        if (refused) refusals.reset()
                         if (videoId.isNotEmpty()) RustCore.invalidateStreamCache(videoId)
                     }
                 }
@@ -380,11 +409,11 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
-    private fun findHttpStatusCode(error: Throwable): Int? {
+    private fun findHttpError(error: Throwable): HttpDataSource.InvalidResponseCodeException? {
         var cur: Throwable? = error
         while (cur != null) {
             if (cur is HttpDataSource.InvalidResponseCodeException) {
-                return cur.responseCode
+                return cur
             }
             cur = cur.cause
         }
@@ -400,14 +429,15 @@ class PlaybackService : MediaLibraryService() {
         return false
     }
 
-    private fun scheduleRetry(player: ExoPlayer) {
-        val delayMs = PlaybackPolicy.backoffDelayMs(retryAttempt)
+    /** Without [resume] the player keeps its own play/pause state, which survives errors. */
+    private fun scheduleRetry(player: ExoPlayer, attempt: Int = retryAttempt, resume: Boolean = true) {
+        val delayMs = PlaybackPolicy.backoffDelayMs(attempt)
         retryAttempt += 1
         retryJob?.cancel()
         retryJob = serviceScope.launch {
             delay(delayMs)
             player.prepare()
-            player.play()
+            if (resume) player.play()
         }
     }
 

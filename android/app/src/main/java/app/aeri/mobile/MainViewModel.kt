@@ -19,10 +19,13 @@ import app.aeri.mobile.data.LibraryRepository
 import app.aeri.mobile.data.LocalMusicRepository
 import app.aeri.mobile.data.PlaylistCodec
 import app.aeri.mobile.data.PlaylistSummary
+import app.aeri.mobile.data.SHARED_TRACK_TITLE
 import app.aeri.mobile.data.SavedAlbum
 import app.aeri.mobile.data.SecureCookieStore
 import app.aeri.mobile.data.SettingsDataStore
 import app.aeri.mobile.data.TrackFrequency
+import app.aeri.mobile.data.isUnnamed
+import app.aeri.mobile.data.namedFrom
 import app.aeri.mobile.domain.AiTrackSuggestion
 import app.aeri.mobile.domain.ListeningStats
 import app.aeri.mobile.domain.OpenAiCompatibleProvider
@@ -95,6 +98,8 @@ data class UiState(
     val errorMessage: String? = null
 )
 
+private const val PLAYBACK_FAILED = "Playback failed"
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = LibraryRepository(application)
     private val settingsStore = SettingsDataStore(application)
@@ -113,6 +118,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     private var controller: MediaController? = null
+
+    /** Set when something was played before the player connected; holds the shuffle choice. */
+    private var shuffleOnConnect: Boolean? = null
     private var sleepJob: Job? = null
     private var suggestionJob: Job? = null
     private var searchJob: Job? = null
@@ -223,11 +231,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@addListener
             }
             controller = mc
-            syncFromController(mc)
+            val shuffle = shuffleOnConnect
+            if (shuffle == null) syncFromController(mc) else startQueue(mc, shuffle)
+            shuffleOnConnect = null
 
             mc.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _ui.value = _ui.value.copy(isPlaying = isPlaying)
+                    // A retry worked, so the failure message no longer holds.
+                    if (isPlaying && _ui.value.errorMessage?.startsWith(PLAYBACK_FAILED) == true) clearError()
                     if (!isPlaying) {
                         flushCurrentPlayTime(mc.currentPosition)
                     }
@@ -278,7 +290,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 override fun onPlayerError(error: PlaybackException) {
                     _ui.value = _ui.value.copy(
                         isBuffering = false,
-                        errorMessage = "Playback failed: ${error.cause?.message ?: error.message}"
+                        errorMessage = "$PLAYBACK_FAILED: ${error.cause?.message ?: error.message}"
                     )
                 }
             })
@@ -300,7 +312,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (mc.mediaItemCount == 0) {
             viewModelScope.launch {
                 val restored = repository.restoreQueueSnapshot()
-                if (restored != null) {
+                // A shared link may have started playing while the old queue was loading.
+                if (restored != null && mc.mediaItemCount == 0) {
                     val (tracks, idx, posMs) = restored
                     _ui.value = _ui.value.copy(
                         queue = tracks,
@@ -506,17 +519,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastLoggedTrack = track
         lastLoggedPosMs = 0L
 
-        if (mc != null) {
+        if (mc == null) {
+            shuffleOnConnect = shuffle
+        } else if (sameQueue && mc.mediaItemCount == queue.size) {
             mc.shuffleModeEnabled = shuffle
-            if (sameQueue && mc.mediaItemCount == queue.size) {
-                mc.seekTo(idx, 0L)
-                mc.prepare()
-                mc.play()
-            } else {
-                mc.setMediaItems(queue.map { it.toMediaItem() }, idx, 0L)
-                mc.prepare()
-                mc.play()
-            }
+            mc.seekTo(idx, 0L)
+            mc.prepare()
+            mc.play()
+        } else {
+            startQueue(mc, shuffle)
         }
 
         fetchLyrics(track)
@@ -525,16 +536,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (queue.size == 1 && !track.isLocal) {
             viewModelScope.launch {
                 try {
-                    val radioTracks = RustCore.radio(track.id).filter { it.id != track.id }
-                    if (_ui.value.currentTrack?.id == track.id && radioTracks.isNotEmpty()) {
-                        val merged = listOf(track) + radioTracks
-                        _ui.value = _ui.value.copy(queue = merged, queueIndex = 0)
+                    val radio = RustCore.radio(track.id)
+                    if (_ui.value.currentTrack?.id == track.id && radio.isNotEmpty()) {
+                        val named = track.namedFrom(radio)
+                        val radioTracks = radio.filter { it.id != track.id }
+                        _ui.value = _ui.value.copy(currentTrack = named, queue = listOf(named) + radioTracks, queueIndex = 0)
+                        if (named != track) {
+                            lastLoggedTrack = named
+                            controller?.takeIf { it.currentMediaItem?.mediaId == named.id }
+                                ?.let { it.replaceMediaItem(it.currentMediaItemIndex, named.toMediaItem()) }
+                            fetchLyrics(named)
+                        }
                         controller?.addMediaItems(radioTracks.map { it.toMediaItem() })
                         persistQueueSnapshot()
                     }
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    private fun startQueue(mc: MediaController, shuffle: Boolean) {
+        mc.shuffleModeEnabled = shuffle
+        mc.setMediaItems(_ui.value.queue.map { it.toMediaItem() }, _ui.value.queueIndex, 0L)
+        mc.prepare()
+        mc.play()
+    }
+
+    /** Plays a shared link, using the song's saved details when the library has them. */
+    fun playShared(videoId: String) {
+        viewModelScope.launch {
+            playTrack(repository.findTrack(videoId) ?: Track(id = videoId, title = SHARED_TRACK_TITLE, artist = ""))
         }
     }
 
@@ -620,6 +652,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fetchLyrics(track: Track) {
+        if (track.isUnnamed) return
         viewModelScope.launch {
             _ui.value = _ui.value.copy(isLoadingLyrics = true)
             try {

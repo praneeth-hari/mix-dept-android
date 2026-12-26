@@ -59,7 +59,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pendingDeepLink = intent?.data
+        // Android hands over the same link again after a rotation or from the recent apps list; open it only once.
+        val fromRecents = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromRecents) pendingDeepLink = intent.data
         setContent {
             val vm: MainViewModel = viewModel()
             val state by vm.ui.collectAsState()
@@ -122,7 +124,7 @@ fun AeriApp(
             is DeepLinkTarget.OpenSearch -> { tab = 2; vm.closeBrowse() }
             is DeepLinkTarget.OpenLibrary -> { tab = 3; vm.closeBrowse() }
             is DeepLinkTarget.PlayTrack -> {
-                vm.playTrack(Track(id = target.videoId, title = "Shared Track", artist = ""))
+                vm.playShared(target.videoId)
             }
             is DeepLinkTarget.OpenBrowse -> {
                 vm.openBrowse(target.browseId)

@@ -15,6 +15,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +32,24 @@ data class TrackEntity(
     @ColumnInfo(name = "local_uri") val localUri: String? = null,
     @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis()
 )
+
+/** A shared link carries only the song's ID, so an unknown song gets this name until its real one is saved. */
+const val SHARED_TRACK_TITLE = "Shared Track"
+
+private val TrackEntity.isUnnamed get() = title == SHARED_TRACK_TITLE && artist.isBlank()
+
+/** These details, with whatever is missing taken from the saved copy. An unnamed shared track adds nothing to it. */
+private fun TrackEntity.filledFrom(old: TrackEntity?): TrackEntity = when {
+    old == null -> this
+    isUnnamed -> old
+    else -> copy(
+        artist = artist.ifBlank { old.artist },
+        // Versions up to 0.1.2 saved a missing album as the word "null".
+        album = album ?: old.album.takeUnless { it == "null" },
+        durationSec = durationSec ?: old.durationSec,
+        thumbUrl = thumbUrl.ifBlank { old.thumbUrl }
+    )
+}
 
 @Entity(
     tableName = "favorites",
@@ -181,11 +200,29 @@ interface LibraryDao {
     @Query("SELECT track_id FROM favorites WHERE track_id = :trackId LIMIT 1")
     suspend fun findFavoriteId(trackId: String): String?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertTrack(track: TrackEntity)
+    // Never REPLACE here: it deletes the old row first, and the cascading foreign keys then delete
+    // the track's favorite, playlist entries and listening history.
+    @Upsert
+    suspend fun writeTracks(tracks: List<TrackEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertTracks(tracks: List<TrackEntity>)
+    @Query("SELECT * FROM tracks WHERE id IN (:trackIds)")
+    suspend fun findTracks(trackIds: List<String>): List<TrackEntity>
+
+    @Query("SELECT * FROM tracks WHERE id = :trackId")
+    suspend fun findTrack(trackId: String): TrackEntity?
+
+    /** Saves each track without losing details that are already saved. */
+    @Transaction
+    suspend fun upsertTracks(tracks: List<TrackEntity>) {
+        // In parts, because older Android versions allow only 999 values in one query.
+        for (part in tracks.chunked(500)) {
+            val merged = findTracks(part.map { it.id }.distinct()).associateByTo(LinkedHashMap()) { it.id }
+            for (track in part) merged[track.id] = track.filledFrom(merged[track.id])
+            writeTracks(merged.values.toList())
+        }
+    }
+
+    suspend fun upsertTrack(track: TrackEntity) = upsertTracks(listOf(track))
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertFavorite(favorite: FavoriteEntity)

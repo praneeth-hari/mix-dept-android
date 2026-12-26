@@ -3,6 +3,7 @@ package app.aeri.mobile.data
 import android.content.Context
 import android.webkit.CookieManager
 import app.aeri.mobile.Track
+import app.aeri.mobile.textOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -45,6 +46,24 @@ data class FollowedArtist(
     val thumbUrl: String,
     val followedAtMs: Long
 )
+
+internal fun TrackEntity.toTrack() = Track(
+    id = id,
+    title = title,
+    artist = artist,
+    // Versions up to 0.1.2 saved a missing album as the word "null".
+    album = album.takeUnless { it == "null" },
+    durationSec = durationSec,
+    thumbUrl = thumbUrl,
+    isLocal = isLocal,
+    localUri = localUri
+)
+
+internal val Track.isUnnamed get() = title == SHARED_TRACK_TITLE && artist.isBlank()
+
+/** A shared song's real details. YouTube's radio for a song lists the song itself too. */
+internal fun Track.namedFrom(radio: List<Track>): Track =
+    if (isUnnamed) radio.find { it.id == id && it.title.isNotBlank() } ?: this else this
 
 class LibraryRepository(context: Context) {
     private val appContext = context.applicationContext
@@ -109,7 +128,7 @@ class LibraryRepository(context: Context) {
                             id = o.getString("id"),
                             title = o.getString("title"),
                             artist = o.optString("artist", ""),
-                            album = o.optString("album", "").ifEmpty { null },
+                            album = o.textOrNull("album"),
                             durationSec = if (o.has("durationSec") && !o.isNull("durationSec")) {
                                 o.optInt("durationSec")
                             } else {
@@ -134,6 +153,10 @@ class LibraryRepository(context: Context) {
             )
         }
         legacyPrefs.edit().remove("favorites_json").apply()
+    }
+
+    suspend fun findTrack(trackId: String): Track? = withContext(Dispatchers.IO) {
+        dao.findTrack(trackId)?.toTrack()
     }
 
     suspend fun toggleFavorite(track: Track) = withContext(Dispatchers.IO) {
@@ -292,17 +315,6 @@ class LibraryRepository(context: Context) {
         } catch (_: Exception) {
         }
     }
-
-    private fun TrackEntity.toTrack() = Track(
-        id = id,
-        title = title,
-        artist = artist,
-        album = album,
-        durationSec = durationSec,
-        thumbUrl = thumbUrl,
-        isLocal = isLocal,
-        localUri = localUri
-    )
 
     private fun Track.toEntity(now: Long) = TrackEntity(
         id = id,

@@ -1,29 +1,60 @@
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::innertube::{self, ResolvedStream};
 
 const ORIGIN: &str = "https://music.youtube.com";
 const FALLBACK_VERSION: &str = "1.20261006.10.00";
 const CONSENT: &str = "SOCS=CAISAiAD";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
+/// How long a visitor id is used before a new one is fetched.
+const VISITOR_SECS: u64 = 3600 * 12;
+/// After a failed fetch there is no id; try again soon, but not on every call.
+const NO_VISITOR_SECS: u64 = 30;
+
+#[derive(Clone)]
 struct WebState {
+    /// Counts up with every fetch, so a session can be named without exposing its visitor id.
+    session: u64,
     version: String,
     visitor_data: String,
     fetched_at: u64,
 }
 
+/// A resolved stream and the session it was issued to.
+#[derive(Serialize)]
+pub struct IssuedStream {
+    #[serde(flatten)]
+    pub stream: ResolvedStream,
+    pub session: u64,
+}
+
 pub struct YtmApi {
     web: tokio::sync::Mutex<Option<WebState>>,
     cookie: RwLock<Option<String>>,
+    /// Sessions up to and including this one are not used again.
+    rejected: AtomicU64,
+    origin: String,
+    player_origin: String,
 }
 
 impl YtmApi {
     pub fn new() -> Self {
+        Self::at(ORIGIN, innertube::ORIGIN)
+    }
+
+    fn at(origin: &str, player_origin: &str) -> Self {
         Self {
             web: tokio::sync::Mutex::new(None),
             cookie: RwLock::new(None),
+            rejected: AtomicU64::new(0),
+            origin: origin.to_owned(),
+            player_origin: player_origin.to_owned(),
         }
     }
 
@@ -32,8 +63,29 @@ impl YtmApi {
         *guard = cookie.filter(|c| !c.trim().is_empty());
     }
 
-    pub async fn visitor_data(&self, http: &reqwest::Client) -> String {
-        self.ensure_web(http).await.visitor_data
+    /// Resolves a track's audio as the current session.
+    pub async fn stream(
+        &self,
+        http: &reqwest::Client,
+        video_id: &str,
+        quality: &str,
+    ) -> anyhow::Result<IssuedStream> {
+        let web = self.ensure_web(http).await;
+        let stream = innertube::resolve_audio_with_quality(
+            http,
+            &self.player_origin,
+            video_id,
+            &web.visitor_data,
+            quality,
+        )
+        .await?;
+        Ok(IssuedStream { stream, session: web.session })
+    }
+
+    /// YouTube refuses every stream issued to some visitor ids. This makes the next call fetch a new one.
+    /// Rejecting a session that was already replaced does nothing, and this never waits.
+    pub fn reject_session(&self, session: u64) {
+        self.rejected.fetch_max(session, Ordering::SeqCst);
     }
 
     async fn ensure_web(&self, http: &reqwest::Client) -> WebState {
@@ -42,38 +94,30 @@ impl YtmApi {
             .unwrap_or_default()
             .as_secs();
 
-        {
-            let guard = self.web.lock().await;
-            if let Some(ref st) = *guard {
-                if now.saturating_sub(st.fetched_at) < 3600 * 12 {
-                    return WebState {
-                        version: st.version.clone(),
-                        visitor_data: st.visitor_data.clone(),
-                        fetched_at: st.fetched_at,
-                    };
-                }
+        // Held while fetching, so callers that need a new session share one fetch.
+        let mut guard = self.web.lock().await;
+        if let Some(st) = guard.as_ref() {
+            let lifetime = if st.visitor_data.is_empty() { NO_VISITOR_SECS } else { VISITOR_SECS };
+            if st.session > self.rejected.load(Ordering::SeqCst)
+                && now.saturating_sub(st.fetched_at) < lifetime
+            {
+                return st.clone();
             }
         }
 
-        let fetched = self.scrape_web(http).await.unwrap_or(WebState {
-            version: FALLBACK_VERSION.to_owned(),
-            visitor_data: String::new(),
-            fetched_at: now,
-        });
-
-        let mut guard = self.web.lock().await;
-        let out = WebState {
-            version: fetched.version.clone(),
-            visitor_data: fetched.visitor_data.clone(),
-            fetched_at: fetched.fetched_at,
-        };
-        *guard = Some(fetched);
-        out
+        let session = guard.as_ref().map_or(1, |st| st.session + 1);
+        let (version, visitor_data) = self
+            .scrape_web(http)
+            .await
+            .unwrap_or_else(|_| (FALLBACK_VERSION.to_owned(), String::new()));
+        let fresh = WebState { session, version, visitor_data, fetched_at: now };
+        *guard = Some(fresh.clone());
+        fresh
     }
 
-    async fn scrape_web(&self, http: &reqwest::Client) -> anyhow::Result<WebState> {
+    async fn scrape_web(&self, http: &reqwest::Client) -> anyhow::Result<(String, String)> {
         let html = http
-            .get(ORIGIN)
+            .get(&self.origin)
             .header("User-Agent", WEB_UA)
             .header("Cookie", CONSENT)
             .timeout(Duration::from_secs(10))
@@ -86,16 +130,7 @@ impl YtmApi {
         let version = extract_json_str(&html, "INNERTUBE_CLIENT_VERSION")
             .unwrap_or_else(|| FALLBACK_VERSION.to_owned());
         let visitor_data = extract_json_str(&html, "VISITOR_DATA").unwrap_or_default();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        Ok(WebState {
-            version,
-            visitor_data,
-            fetched_at: now,
-        })
+        Ok((version, visitor_data))
     }
 
     pub async fn call(
@@ -174,4 +209,197 @@ fn extract_cookie<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    /// A local stand-in for YouTube. The n-th page it serves carries visitor id "visitor-n", and each
+    /// stream address names the visitor id it was requested with.
+    struct FakeYoutube {
+        api: YtmApi,
+        http: reqwest::Client,
+        pages: Arc<AtomicUsize>,
+    }
+
+    impl FakeYoutube {
+        fn start(serves_pages: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let pages = Arc::new(AtomicUsize::new(0));
+            let served = pages.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let served = served.clone();
+                    std::thread::spawn(move || answer(socket.unwrap(), &served, serves_pages));
+                }
+            });
+            Self {
+                api: YtmApi::at(&origin, &origin),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                pages,
+            }
+        }
+
+        async fn stream(&self) -> IssuedStream {
+            self.api.stream(&self.http, "song", "auto").await.unwrap()
+        }
+
+        fn pages(&self) -> usize {
+            self.pages.load(Ordering::SeqCst)
+        }
+    }
+
+    fn answer(mut socket: std::net::TcpStream, pages: &AtomicUsize, serves_pages: bool) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_lowercase();
+        let header = |name: &str| {
+            head.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let mut body = vec![0u8; header("content-length").parse().unwrap_or(0)];
+        socket.read_exact(&mut body).unwrap();
+
+        let (status, reply) = if head.starts_with("get ") {
+            let page = pages.fetch_add(1, Ordering::SeqCst) + 1;
+            // Long enough for concurrent callers to pile up.
+            std::thread::sleep(Duration::from_millis(100));
+            if serves_pages {
+                ("200 OK", format!(r#"{{"VISITOR_DATA":"visitor-{page}"}}"#))
+            } else {
+                ("503 Service Unavailable", String::new())
+            }
+        } else {
+            let url = format!("https://stream.test/{}", header("x-goog-visitor-id"));
+            let reply = json!({
+                "playabilityStatus": { "status": "OK" },
+                "streamingData": { "adaptiveFormats": [{ "itag": 251, "url": url }] },
+            });
+            ("200 OK", reply.to_string())
+        };
+        let _ = write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_is_kept_until_it_is_rejected() {
+        let yt = FakeYoutube::start(true);
+        let (first, second) = (yt.stream().await, yt.stream().await);
+        assert_eq!(first.stream.url, "https://stream.test/visitor-1");
+        assert_eq!(second.session, first.session);
+        assert_eq!(yt.pages(), 1);
+    }
+
+    #[tokio::test]
+    async fn streams_are_resolved_with_the_replacement_visitor() {
+        let yt = FakeYoutube::start(true);
+        let refused = yt.stream().await;
+        yt.api.reject_session(refused.session);
+        let fresh = yt.stream().await;
+        assert_eq!(fresh.stream.url, "https://stream.test/visitor-2");
+        assert!(fresh.session > refused.session);
+        assert_eq!(yt.pages(), 2);
+    }
+
+    #[tokio::test]
+    async fn late_reports_about_an_old_session_keep_the_new_one() {
+        let yt = FakeYoutube::start(true);
+        let refused = yt.stream().await;
+        yt.api.reject_session(refused.session);
+        yt.stream().await;
+        for _ in 0..5 {
+            yt.api.reject_session(refused.session);
+            assert_eq!(yt.stream().await.stream.url, "https://stream.test/visitor-2");
+        }
+        assert_eq!(yt.pages(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_share_one_refresh() {
+        let yt = FakeYoutube::start(true);
+        let refused = yt.stream().await;
+        let request = || async {
+            yt.api.reject_session(refused.session);
+            yt.stream().await.stream.url
+        };
+        let urls = tokio::join!(request(), request(), request(), request(), request(), request());
+        for url in [urls.0, urls.1, urls.2, urls.3, urls.4, urls.5] {
+            assert_eq!(url, "https://stream.test/visitor-2");
+        }
+        assert_eq!(yt.pages(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_is_neither_repeated_at_once_nor_kept_for_long() {
+        let yt = FakeYoutube::start(false);
+        yt.stream().await;
+        yt.stream().await;
+        assert_eq!(yt.pages(), 1);
+        yt.api.web.lock().await.as_mut().unwrap().fetched_at -= NO_VISITOR_SECS;
+        yt.stream().await;
+        assert_eq!(yt.pages(), 2);
+    }
+
+    #[test]
+    fn the_app_receives_the_session_but_not_the_visitor_id() {
+        let stream = ResolvedStream {
+            url: "u".into(),
+            mime_type: "audio/webm".into(),
+            itag: 251,
+            bitrate: None,
+            duration_ms: 0,
+            loudness_db: None,
+            is_hls: false,
+            user_agent: "ua".into(),
+        };
+        let sent = serde_json::to_value(IssuedStream { stream, session: 7 }).unwrap();
+        assert_eq!(sent["session"], 7);
+        assert_eq!(sent["url"], "u");
+        assert!(sent.get("visitor_data").is_none());
+    }
+
+    /// Needs YouTube, so it only runs on request: `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_streams_play_after_at_most_three_new_sessions() {
+        let (api, http) = (YtmApi::new(), reqwest::Client::new());
+        let found = crate::ytm::search(&api, &http, "telugu", "songs").await.unwrap();
+        for track in found.iter().flat_map(|s| &s.tracks).take(3) {
+            let mut statuses = Vec::new();
+            for _ in 0..4 {
+                let issued = api.stream(&http, &track.id, "auto").await.unwrap();
+                let reply = http
+                    .get(&issued.stream.url)
+                    .header("User-Agent", &issued.stream.user_agent)
+                    .header("Range", "bytes=0-65535")
+                    .send()
+                    .await
+                    .unwrap();
+                statuses.push(reply.status().as_u16());
+                if reply.status().is_success() {
+                    break;
+                }
+                api.reject_session(issued.session);
+            }
+            println!("{}: {statuses:?}", track.id);
+            assert_eq!(statuses.last(), Some(&206));
+        }
+    }
 }
