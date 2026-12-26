@@ -15,6 +15,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -29,8 +30,22 @@ data class TrackEntity(
     @ColumnInfo(name = "thumb_url") val thumbUrl: String = "",
     @ColumnInfo(name = "is_local", defaultValue = "0") val isLocal: Boolean = false,
     @ColumnInfo(name = "local_uri") val localUri: String? = null,
-    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis()
-)
+    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis(),
+    /** JSON list of {name, id}, so artist names stay tappable for saved tracks. */
+    @ColumnInfo(name = "artists_json") val artistsJson: String? = null,
+    @ColumnInfo(name = "album_id") val albumId: String? = null
+) {
+    /** Keeps details already known when a newer copy of the track arrives without them. */
+    fun filledFrom(old: TrackEntity?): TrackEntity = if (old == null) this else copy(
+        artist = artist.ifBlank { old.artist },
+        album = album ?: old.album,
+        durationSec = durationSec ?: old.durationSec,
+        thumbUrl = thumbUrl.ifBlank { old.thumbUrl },
+        localUri = localUri ?: old.localUri,
+        artistsJson = artistsJson ?: old.artistsJson,
+        albumId = albumId ?: old.albumId
+    )
+}
 
 @Entity(
     tableName = "favorites",
@@ -113,7 +128,31 @@ data class ListeningHistoryEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     @ColumnInfo(name = "track_id") val trackId: String,
     @ColumnInfo(name = "played_at_ms") val playedAtMs: Long = System.currentTimeMillis(),
-    @ColumnInfo(name = "duration_played_ms") val durationPlayedMs: Long = 0L
+    @ColumnInfo(name = "duration_played_ms") val durationPlayedMs: Long = 0L,
+    /** Heard long enough to count as a play. Rows from before version 3 all count. */
+    @ColumnInfo(defaultValue = "1") val counted: Boolean = true,
+    @ColumnInfo(defaultValue = "0") val skipped: Boolean = false
+)
+
+/** Playback choices remembered for one track. Null means "use the app-wide setting". */
+@Entity(
+    tableName = "track_preferences",
+    foreignKeys = [
+        ForeignKey(
+            entity = TrackEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["track_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ]
+)
+data class TrackPreferenceEntity(
+    @PrimaryKey @ColumnInfo(name = "track_id") val trackId: String,
+    val speed: Float? = null,
+    @ColumnInfo(name = "gain_db") val gainDb: Float? = null,
+    @ColumnInfo(name = "eq_preset") val eqPreset: Int? = null,
+    @ColumnInfo(name = "lyrics_offset_ms") val lyricsOffsetMs: Long? = null,
+    @ColumnInfo(name = "resume_position_ms") val resumePositionMs: Long? = null
 )
 
 data class HistoryTrackItem(
@@ -181,11 +220,23 @@ interface LibraryDao {
     @Query("SELECT track_id FROM favorites WHERE track_id = :trackId LIMIT 1")
     suspend fun findFavoriteId(trackId: String): String?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertTrack(track: TrackEntity)
+    // Must stay an upsert: REPLACE deletes the old row first, and the cascading foreign keys
+    // then take the track's likes, playlist entries and history with it.
+    @Upsert
+    suspend fun writeTracks(tracks: List<TrackEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertTracks(tracks: List<TrackEntity>)
+    @Query("SELECT * FROM tracks WHERE id IN (:ids)")
+    suspend fun getTracks(ids: List<String>): List<TrackEntity>
+
+    @Transaction
+    suspend fun upsertTracks(tracks: List<TrackEntity>) {
+        for (chunk in tracks.distinctBy { it.id }.chunked(500)) {
+            val known = getTracks(chunk.map { it.id }).associateBy { it.id }
+            writeTracks(chunk.map { it.filledFrom(known[it.id]) })
+        }
+    }
+
+    suspend fun upsertTrack(track: TrackEntity) = upsertTracks(listOf(track))
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertFavorite(favorite: FavoriteEntity)
@@ -256,6 +307,22 @@ interface LibraryDao {
     @Query("UPDATE playlists SET name = :name, description = :description, custom_art_uri = :customArtUri, updated_at_ms = :now WHERE id = :playlistId")
     suspend fun updatePlaylistMeta(playlistId: Long, name: String, description: String, customArtUri: String?, now: Long)
 
+    @Query("SELECT * FROM playlists WHERE id = :playlistId LIMIT 1")
+    suspend fun getPlaylistOnce(playlistId: Long): PlaylistEntity?
+
+    @Query("SELECT * FROM playlist_tracks WHERE playlist_id = :playlistId")
+    suspend fun getPlaylistRefs(playlistId: Long): List<PlaylistTrackCrossRef>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPlaylistRefs(refs: List<PlaylistTrackCrossRef>)
+
+    /** Puts a deleted playlist back exactly as it was, including its id. */
+    @Transaction
+    suspend fun restorePlaylist(playlist: PlaylistEntity, refs: List<PlaylistTrackCrossRef>) {
+        insertPlaylist(playlist)
+        insertPlaylistRefs(refs)
+    }
+
     @Query("DELETE FROM playlists WHERE id = :playlistId")
     suspend fun deletePlaylist(playlistId: Long)
 
@@ -309,9 +376,17 @@ interface LibraryDao {
     suspend fun insertHistory(entry: ListeningHistoryEntity)
 
     @Transaction
-    suspend fun recordPlay(track: TrackEntity, durationPlayedMs: Long) {
+    suspend fun recordPlay(track: TrackEntity, startedAtMs: Long, listenedMs: Long, counted: Boolean, skipped: Boolean) {
         upsertTrack(track)
-        insertHistory(ListeningHistoryEntity(trackId = track.id, durationPlayedMs = durationPlayedMs))
+        insertHistory(
+            ListeningHistoryEntity(
+                trackId = track.id,
+                playedAtMs = startedAtMs,
+                durationPlayedMs = listenedMs,
+                counted = counted,
+                skipped = skipped
+            )
+        )
     }
 
     @Query(
@@ -342,6 +417,7 @@ interface LibraryDao {
         SELECT t.*, COUNT(h.id) AS play_count, SUM(h.duration_played_ms) AS total_ms
         FROM listening_history h
         INNER JOIN tracks t ON t.id = h.track_id
+        WHERE h.counted = 1
         GROUP BY h.track_id
         ORDER BY play_count DESC, total_ms DESC
         LIMIT :limit
@@ -357,6 +433,25 @@ interface LibraryDao {
 
     @Query("DELETE FROM listening_history")
     suspend fun clearListeningHistory()
+
+    @Query("SELECT track_id FROM listening_history WHERE skipped = 1 AND played_at_ms >= :sinceMs")
+    suspend fun getSkippedSince(sinceMs: Long): List<String>
+
+    // --- Per-track preferences ---
+    @Query("SELECT * FROM track_preferences WHERE track_id = :trackId")
+    fun observeTrackPreference(trackId: String): Flow<TrackPreferenceEntity?>
+
+    @Query("SELECT * FROM track_preferences WHERE track_id = :trackId")
+    suspend fun getTrackPreference(trackId: String): TrackPreferenceEntity?
+
+    @Upsert
+    suspend fun writeTrackPreference(preference: TrackPreferenceEntity)
+
+    @Transaction
+    suspend fun editTrackPreference(track: TrackEntity, edit: (TrackPreferenceEntity) -> TrackPreferenceEntity) {
+        upsertTrack(track)
+        writeTrackPreference(edit(getTrackPreference(track.id) ?: TrackPreferenceEntity(track.id)))
+    }
 
     // --- Search History ---
     @Query("SELECT * FROM search_history ORDER BY searched_at_ms DESC LIMIT 20")
@@ -437,9 +532,10 @@ interface LibraryDao {
         SearchHistoryEntity::class,
         SavedAlbumEntity::class,
         FollowedArtistEntity::class,
-        PlaybackQueueEntity::class
+        PlaybackQueueEntity::class,
+        TrackPreferenceEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class AeriDatabase : RoomDatabase() {
@@ -539,6 +635,29 @@ abstract class AeriDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tracks ADD COLUMN artists_json TEXT")
+                db.execSQL("ALTER TABLE tracks ADD COLUMN album_id TEXT")
+                db.execSQL("ALTER TABLE listening_history ADD COLUMN counted INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE listening_history ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_preferences` (
+                        `track_id` TEXT NOT NULL,
+                        `speed` REAL,
+                        `gain_db` REAL,
+                        `eq_preset` INTEGER,
+                        `lyrics_offset_ms` INTEGER,
+                        `resume_position_ms` INTEGER,
+                        PRIMARY KEY(`track_id`),
+                        FOREIGN KEY(`track_id`) REFERENCES `tracks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: AeriDatabase? = null
 
@@ -549,7 +668,7 @@ abstract class AeriDatabase : RoomDatabase() {
                     AeriDatabase::class.java,
                     "aeri_library.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

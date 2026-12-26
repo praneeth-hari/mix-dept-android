@@ -212,3 +212,30 @@ pub async fn resolve_audio_with_quality(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that a resolved stream really serves audio. Needs the internet: `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_streams_serve_audio() {
+        let http = reqwest::Client::new();
+        let api = crate::ytmapi::YtmApi::new();
+        let visitor = api.visitor_data(&http).await;
+        let found = crate::ytm::search(&api, &http, "telugu", "songs").await.unwrap();
+        for track in found.iter().flat_map(|s| &s.tracks).take(3) {
+            let id = track.id.as_str();
+            let stream = resolve_audio(&http, id, &visitor).await.unwrap();
+            let reply = http
+                .get(&stream.url)
+                .header("User-Agent", &stream.user_agent)
+                .header("Range", "bytes=0-65535")
+                .send()
+                .await
+                .unwrap();
+            assert!(reply.status().is_success(), "{id}: {}", reply.status());
+        }
+    }
+}

@@ -7,7 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -16,28 +16,43 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import app.aeri.mobile.audio.AudioEffectsManager
 import app.aeri.mobile.audio.MediaCacheProvider
+import app.aeri.mobile.audio.SoundMapper
+import app.aeri.mobile.audio.SoundProcessor
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.LibraryRepository
-import app.aeri.mobile.data.SettingsDataStore
+import app.aeri.mobile.data.TrackPreferenceEntity
+import app.aeri.mobile.domain.FinishedPlay
+import app.aeri.mobile.domain.PlayTracker
+import app.aeri.mobile.playback.PlaybackControls
+import app.aeri.mobile.playback.PlaybackRules
+import app.aeri.mobile.playback.localUri
+import app.aeri.mobile.playback.playableUri
+import app.aeri.mobile.playback.toMediaItem
+import app.aeri.mobile.playback.toTrack
 import app.aeri.mobile.system.AeriWidgetProvider
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +62,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.IOException
+import app.aeri.mobile.playback.StreamDns
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
@@ -55,9 +73,15 @@ class PlaybackService : MediaLibraryService() {
     private var retryJob: Job? = null
     private var preloadJob: Job? = null
     private var retryAttempt = 0
-    private val audioEffects = AudioEffectsManager()
-    private lateinit var settingsStore: SettingsDataStore
-    private lateinit var libraryRepository: LibraryRepository
+    private val sound = SoundProcessor()
+    private val libraryRepository: LibraryRepository get() = application.mixDept.library
+    private val playTracker = PlayTracker(SystemClock::elapsedRealtime, System::currentTimeMillis)
+    private var trackPreference: TrackPreferenceEntity? = null
+    private var preferenceJob: Job? = null
+    private var tickJob: Job? = null
+    private var saveQueueJob: Job? = null
+    private var extendJob: Job? = null
+    private var audibleTrackId: String? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var currentSettings = AppSettings()
@@ -79,15 +103,16 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        settingsStore = SettingsDataStore(this)
-        libraryRepository = LibraryRepository(this)
         registerNetworkObserver()
 
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+        val streamDns = StreamDns()
+        val streamHttp = OkHttpClient.Builder()
+            .dns(streamDns)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val httpDataSourceFactory = OkHttpDataSource.Factory(streamHttp)
             .setUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(15_000)
 
         val resolvingFactory = ResolvingDataSource.Factory(httpDataSourceFactory) { dataSpec: DataSpec ->
             val uri = dataSpec.uri
@@ -117,8 +142,10 @@ class PlaybackService : MediaLibraryService() {
                 if (stream.userAgent.isNotEmpty()) {
                     headers["User-Agent"] = stream.userAgent
                 }
+                val streamUri = Uri.parse(stream.url)
+                streamDns.expect(streamUri.host, streamUri.getQueryParameter("ip"))
                 dataSpec.buildUpon()
-                    .setUri(Uri.parse(stream.url))
+                    .setUri(streamUri)
                     .setHttpRequestHeaders(headers)
                     .build()
             } else {
@@ -130,11 +157,22 @@ class PlaybackService : MediaLibraryService() {
         val cacheFactory = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(resolvingFactory)
+            // Each quality is a different file, so bytes of one must never continue another.
+            .setCacheKeyFactory { spec ->
+                val quality = currentSettings.audioQuality
+                spec.uri.toString() + if (quality == app.aeri.mobile.data.AudioQuality.LOW_DATA || quality == app.aeri.mobile.data.AudioQuality.STANDARD) "#${quality.name}" else ""
+            }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         val hybridDataSourceFactory = DefaultDataSource.Factory(this, cacheFactory)
 
-        val player = ExoPlayer.Builder(this)
+        // The sound chain needs decoded PCM, so audio offload stays off.
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(sound)).build()
+        }
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(hybridDataSourceFactory))
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -148,33 +186,48 @@ class PlaybackService : MediaLibraryService() {
             .build()
 
         serviceScope.launch {
-            settingsStore.settings.collect { s ->
+            application.mixDept.settings.settings.collect { s ->
                 currentSettings = s
                 RustCore.preferredQuality = when (s.audioQuality) {
                     app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
                     app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
                     else -> "auto"
                 }
-                if (player.playbackParameters.speed != s.playbackSpeed) {
-                    player.setPlaybackSpeed(s.playbackSpeed)
-                }
-                audioEffects.attach(player.audioSessionId)
-                audioEffects.applyEqualizer(s.equalizerEnabled, s.equalizerPreset)
-                audioEffects.applyBassBoost(s.equalizerEnabled, s.bassBoostStrength)
-                val curId = player.currentMediaItem?.mediaId
-                val loudness = curId?.let { RustCore.getCachedStream(it)?.loudnessDb }
-                audioEffects.applyLoudnessNormalization(s.normalizeVolume, loudness)
+                player.skipSilenceEnabled = s.skipSilence
+                if (s.fadeSeconds == 0 && PlaybackControls.sleepDeadline.value == null) player.volume = 1f
+                applySound(player)
             }
         }
+        serviceScope.launch {
+            PlaybackControls.sleepAtTrackEnd.collect { player.pauseAtEndOfMediaItems = it }
+        }
+        restoreQueue(player)
 
         player.addListener(object : Player.Listener {
-            override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                audioEffects.attach(audioSessionId)
-                audioEffects.applyEqualizer(currentSettings.equalizerEnabled, currentSettings.equalizerPreset)
-                audioEffects.applyBassBoost(currentSettings.equalizerEnabled, currentSettings.bassBoostStrength)
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                    scheduleQueueSave(player)
+                    extendQueueIfNeeded(player)
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                    PlaybackControls.sleepAtTrackEnd.value = false
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && playTracker.isIdle) playTracker.moveTo(player.currentMediaItem?.toTrack(), false)
+                playTracker.setDuration(player.duration)
+                playTracker.setPlaying(isPlaying)
+                if (isPlaying) {
+                    startTicking(player)
+                    extendQueueIfNeeded(player)
+                } else {
+                    tickJob?.cancel()
+                    saveProgress(player)
+                }
                 val md = player.currentMediaItem?.mediaMetadata
                 AeriWidgetProvider.pushState(
                     this@PlaybackService,
@@ -185,8 +238,20 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // Switching a stream to HLS replaces the item but not the song.
+                val sameSong = reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+                    mediaItem?.mediaId == audibleTrackId
+                if (sameSong) return
                 retryJob?.cancel()
                 retryAttempt = 0
+                audibleTrackId = mediaItem?.mediaId
+                val byHand = reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+                record(playTracker.moveTo(mediaItem?.toTrack(), byHand))
+                if (PlaybackControls.abLoop.value?.trackId != mediaItem?.mediaId) PlaybackControls.abLoop.value = null
+                followTrackPreference(player, mediaItem?.toTrack())
+                scheduleQueueSave(player)
+                extendQueueIfNeeded(player)
 
                 val md = mediaItem?.mediaMetadata
                 AeriWidgetProvider.pushState(
@@ -195,10 +260,6 @@ class PlaybackService : MediaLibraryService() {
                     md?.artist?.toString(),
                     player.isPlaying
                 )
-
-                val curId = mediaItem?.mediaId
-                val loudness = curId?.let { RustCore.getCachedStream(it)?.loudnessDb }
-                audioEffects.applyLoudnessNormalization(currentSettings.normalizeVolume, loudness)
 
                 // Preload next online track URL in background for gapless transitions
                 preloadJob?.cancel()
@@ -220,6 +281,11 @@ class PlaybackService : MediaLibraryService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     retryAttempt = 0
+                    playTracker.setDuration(player.duration)
+                    // The stream's loudness is only known once it has been opened.
+                    applySound(player)
+                } else if (playbackState == Player.STATE_ENDED) {
+                    record(playTracker.moveTo(null, false))
                 }
             }
 
@@ -279,10 +345,129 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
+    // --- Sound ---
+    private fun applySound(player: Player) {
+        val loudness = player.currentMediaItem?.mediaId?.let { RustCore.getCachedStream(it)?.loudnessDb }
+        val next = SoundMapper.toConfig(currentSettings, trackPreference, loudness)
+        if (sound.config != next) sound.config = next
+        val speed = trackPreference?.speed ?: currentSettings.playbackSpeed
+        if (player.playbackParameters.speed != speed) player.setPlaybackSpeed(speed)
+    }
+
+    /** Applies this track's own settings, now and whenever they change while it plays. */
+    private fun followTrackPreference(player: Player, track: Track?) {
+        preferenceJob?.cancel()
+        trackPreference = null
+        applySound(player)
+        if (track == null) return
+        preferenceJob = serviceScope.launch {
+            var first = true
+            libraryRepository.observeTrackPreference(track.id).collect { preference ->
+                trackPreference = preference
+                applySound(player)
+                if (first && currentSettings.resumeLongTracks && player.currentPosition < 3_000L) {
+                    PlaybackRules.resumePosition(preference?.resumePositionMs, (track.durationSec ?: 0) * 1000L)
+                        ?.let(player::seekTo)
+                }
+                first = false
+            }
+        }
+    }
+
+    // --- Things that depend on the playback position ---
+    private fun startTicking(player: Player) {
+        tickJob?.cancel()
+        if (PlaybackControls.sleepDeadline.value?.let { it <= SystemClock.elapsedRealtime() } == true) {
+            PlaybackControls.cancelSleep()
+        }
+        tickJob = serviceScope.launch {
+            var ticks = 0
+            while (true) {
+                val position = player.currentPosition
+                PlaybackControls.abLoop.value?.let { if (it.shouldJumpBack(position)) player.seekTo(it.startMs) }
+                val fade = PlaybackRules.fadeVolume(position, player.duration, currentSettings.fadeSeconds * 1000L)
+                val sleepLeft = PlaybackControls.sleepDeadline.value?.minus(SystemClock.elapsedRealtime())
+                player.volume = fade * (sleepLeft?.let(PlaybackRules::sleepVolume) ?: 1f)
+                if (sleepLeft != null && sleepLeft <= 0L) {
+                    PlaybackControls.cancelSleep()
+                    player.pause()
+                    player.volume = 1f
+                }
+                if (++ticks % 25 == 0) saveProgress(player)
+                delay(200)
+            }
+        }
+    }
+
+    private fun saveProgress(player: Player) {
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val duration = player.duration
+        val track = player.currentMediaItem?.toTrack() ?: return
+        application.mixDept.appScope.launch {
+            libraryRepository.updateCurrentQueuePosition(position)
+            if (duration >= PlaybackRules.LONG_TRACK_MS) {
+                libraryRepository.editTrackPreference(track) { it.copy(resumePositionMs = position) }
+            }
+        }
+    }
+
+    private fun record(play: FinishedPlay?) {
+        if (play == null || currentSettings.historyPaused) return
+        application.mixDept.appScope.launch { libraryRepository.recordPlay(play) }
+    }
+
+    // --- Queue ---
+    private fun restoreQueue(player: Player) {
+        serviceScope.launch {
+            val (tracks, index, position) = libraryRepository.restoreQueueSnapshot() ?: return@launch
+            // Something may have started playing while the saved queue was loading.
+            if (player.mediaItemCount == 0) player.setMediaItems(tracks.map { it.toMediaItem() }, index, position)
+        }
+    }
+
+    private fun scheduleQueueSave(player: Player) {
+        saveQueueJob?.cancel()
+        saveQueueJob = serviceScope.launch {
+            delay(600)
+            val tracks = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).toTrack() }
+            if (tracks.isNotEmpty()) {
+                libraryRepository.saveQueueSnapshot(tracks, player.currentMediaItemIndex, player.currentPosition)
+            }
+        }
+    }
+
+    /** Adds similar tracks when the queue is about to run out. */
+    private fun extendQueueIfNeeded(player: Player) {
+        val seed = player.currentMediaItem?.toTrack() ?: return
+        val needed = player.playWhenReady && extendJob?.isActive != true && PlaybackRules.shouldExtendQueue(
+            enabled = currentSettings.autoplay,
+            isLocal = seed.isLocal,
+            repeatMode = player.repeatMode,
+            shuffled = player.shuffleModeEnabled,
+            hasNext = player.hasNextMediaItem(),
+            index = player.currentMediaItemIndex,
+            count = player.mediaItemCount
+        )
+        if (!needed) return
+        extendJob = serviceScope.launch {
+            val similar = try {
+                RustCore.radio(seed.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            // The listener may have started something else in the meantime.
+            if (player.currentMediaItem?.mediaId != seed.id) return@launch
+            val queued = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet()
+            player.addMediaItems(similar.filter { it.id !in queued }.map { it.toMediaItem(autoplay = true) })
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val player = mediaLibrarySession?.player
         when (intent?.action) {
-            ACTION_TOGGLE -> player?.let { if (it.isPlaying) it.pause() else it.play() }
+            ACTION_TOGGLE -> player?.let { Util.handlePlayPauseButtonAction(it) }
             ACTION_NEXT -> player?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() }
             ACTION_PREV -> player?.let {
                 if (it.currentPosition > 3000L) it.seekTo(0L)
@@ -343,9 +528,27 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             val resolved = mediaItems.map { item ->
                 if (item.localConfiguration != null) item
-                else item.buildUpon().setUri(trackUri(item.mediaId)).build()
+                else item.buildUpon().setUri(playableUri(item.mediaId, item.localUri)).build()
             }.toMutableList()
             return Futures.immediateFuture(resolved)
+        }
+
+        /** Lets headset buttons and the system media card start the last queue again. */
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+            serviceScope.launch {
+                val saved = libraryRepository.restoreQueueSnapshot()
+                if (saved == null) {
+                    future.setException(UnsupportedOperationException("Nothing to resume"))
+                } else {
+                    val (tracks, index, position) = saved
+                    future.set(MediaSession.MediaItemsWithStartPosition(tracks.map { it.toMediaItem() }, index, position))
+                }
+            }
+            return future
         }
     }
 
@@ -361,24 +564,6 @@ class PlaybackService : MediaLibraryService() {
                     .build()
             )
             .build()
-
-    private fun Track.toMediaItem(): MediaItem {
-        val uri = if (isLocal && !localUri.isNullOrBlank()) Uri.parse(localUri) else trackUri(id)
-        return MediaItem.Builder()
-            .setMediaId(id)
-            .setUri(uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(title)
-                    .setArtist(artist)
-                    .setAlbumTitle(album)
-                    .setIsBrowsable(false)
-                    .setIsPlayable(true)
-                    .apply { if (thumbUrl.isNotEmpty()) setArtworkUri(Uri.parse(thumbUrl)) }
-                    .build()
-            )
-            .build()
-    }
 
     private fun findHttpStatusCode(error: Throwable): Int? {
         var cur: Throwable? = error
@@ -461,10 +646,9 @@ class PlaybackService : MediaLibraryService() {
             networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
         } catch (_: Exception) {
         }
-        retryJob?.cancel()
-        preloadJob?.cancel()
+        record(playTracker.moveTo(null, false))
+        mediaLibrarySession?.player?.let(::saveProgress)
         serviceScope.cancel()
-        audioEffects.release()
         mediaLibrarySession?.run {
             player.release()
             release()

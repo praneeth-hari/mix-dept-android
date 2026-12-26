@@ -17,6 +17,7 @@ struct WebState {
 pub struct YtmApi {
     web: tokio::sync::Mutex<Option<WebState>>,
     cookie: RwLock<Option<String>>,
+    region: RwLock<String>,
 }
 
 impl YtmApi {
@@ -24,12 +25,20 @@ impl YtmApi {
         Self {
             web: tokio::sync::Mutex::new(None),
             cookie: RwLock::new(None),
+            region: RwLock::new("US".to_owned()),
         }
     }
 
     pub fn set_cookie(&self, cookie: Option<String>) {
         let mut guard = self.cookie.write().unwrap_or_else(|e| e.into_inner());
         *guard = cookie.filter(|c| !c.trim().is_empty());
+    }
+
+    /// Two-letter country used for recommendations; anything else is ignored.
+    pub fn set_region(&self, code: &str) {
+        if code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+            *self.region.write().unwrap_or_else(|e| e.into_inner()) = code.to_owned();
+        }
     }
 
     pub async fn visitor_data(&self, http: &reqwest::Client) -> String {
@@ -102,8 +111,35 @@ impl YtmApi {
         &self,
         http: &reqwest::Client,
         endpoint: &str,
+        body: Value,
+    ) -> anyhow::Result<Value> {
+        self.post(http, endpoint, "", body).await
+    }
+
+    /// Loads the next page of a section list from its continuation token.
+    pub async fn call_continuation(
+        &self,
+        http: &reqwest::Client,
+        endpoint: &str,
+        token: &str,
+    ) -> anyhow::Result<Value> {
+        let token: String = url::form_urlencoded::byte_serialize(
+            // Tokens arrive percent-encoded; decode first so they are not encoded twice.
+            token.replace("%3D", "=").as_bytes(),
+        )
+        .collect();
+        let query = format!("&ctoken={token}&continuation={token}&type=next");
+        self.post(http, endpoint, &query, json!({})).await
+    }
+
+    async fn post(
+        &self,
+        http: &reqwest::Client,
+        endpoint: &str,
+        query: &str,
         mut body: Value,
     ) -> anyhow::Result<Value> {
+        let region = self.region.read().unwrap_or_else(|e| e.into_inner()).clone();
         let web = self.ensure_web(http).await;
         let cookie = self.cookie.read().unwrap_or_else(|e| e.into_inner()).clone();
 
@@ -112,11 +148,11 @@ impl YtmApi {
                 "clientName": "WEB_REMIX",
                 "clientVersion": web.version,
                 "hl": "en",
-                "gl": "US",
+                "gl": region,
             }
         });
 
-        let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
+        let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false{query}");
         let mut req = http
             .post(&url)
             .header("User-Agent", WEB_UA)

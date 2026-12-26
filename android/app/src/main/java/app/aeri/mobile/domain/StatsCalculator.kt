@@ -10,8 +10,14 @@ data class RankedItem(
     val name: String,
     val subtitle: String,
     val playCount: Int,
-    val totalMs: Long
+    val totalMs: Long,
+    val thumbUrl: String = "",
+    val track: Track? = null
 )
+
+/** The first credited artist, which is what rankings group by. */
+val Track.leadArtist: String?
+    get() = (artists.firstOrNull()?.name ?: artist).takeIf { it.isNotBlank() }
 
 data class ListeningStats(
     val totalListeningMs: Long = 0L,
@@ -36,6 +42,7 @@ object StatsCalculator {
 
         var totalMs = 0L
         var last30Ms = 0L
+        var countedPlays = 0
         val thirtyDaysAgo = nowMs - 30L * 24L * 3600L * 1000L
 
         val trackAgg = mutableMapOf<String, Pair<Int, Long>>()
@@ -51,12 +58,16 @@ object StatsCalculator {
             val day = Instant.ofEpochMilli(entry.playedAtMs).atZone(zoneId).toLocalDate()
             activeDays.add(day)
 
+            // Listening time includes unfinished tracks; rankings only use counted plays.
+            if (!entry.counted) continue
+            countedPlays += 1
+
             val track = tracksById[entry.trackId]
             val tCur = trackAgg[entry.trackId] ?: (0 to 0L)
             trackAgg[entry.trackId] = (tCur.first + 1) to (tCur.second + entry.durationPlayedMs)
 
             if (track != null) {
-                val artist = track.artist.ifBlank { "Unknown Artist" }
+                val artist = track.leadArtist ?: "Unknown Artist"
                 val aCur = artistAgg[artist] ?: (0 to 0L)
                 artistAgg[artist] = (aCur.first + 1) to (aCur.second + entry.durationPlayedMs)
 
@@ -79,7 +90,9 @@ object StatsCalculator {
                     name = t?.title ?: id,
                     subtitle = t?.artist ?: "",
                     playCount = agg.first,
-                    totalMs = agg.second
+                    totalMs = agg.second,
+                    thumbUrl = t?.thumbUrl ?: "",
+                    track = t
                 )
             }
 
@@ -94,12 +107,18 @@ object StatsCalculator {
             .sortedWith(compareByDescending<Map.Entry<String, Pair<Int, Long>>> { it.value.first }.thenByDescending { it.value.second })
             .take(10)
             .map { (album, agg) ->
-                RankedItem(album, "${agg.first} plays", agg.first, agg.second)
+                RankedItem(
+                    album,
+                    "${agg.first} plays",
+                    agg.first,
+                    agg.second,
+                    thumbUrl = tracksById.values.firstOrNull { it.album == album }?.thumbUrl ?: ""
+                )
             }
 
         return ListeningStats(
             totalListeningMs = totalMs,
-            totalPlays = history.size,
+            totalPlays = countedPlays,
             uniqueTracks = trackAgg.size,
             currentStreakDays = currentStreak,
             longestStreakDays = longestStreak,

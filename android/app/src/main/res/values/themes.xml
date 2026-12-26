@@ -1,3 +1,6 @@
 <resources>
-    <style name="Theme.AeriMobile" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.AeriMobile" parent="android:Theme.Material.NoActionBar">
+        <!-- Seen for a moment while the app starts, so it matches the app's own background. -->
+        <item name="android:windowBackground">@color/background</item>
+    </style>
 </resources>
