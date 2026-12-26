@@ -126,23 +126,6 @@ class PlaybackLogicTest {
     }
 
     @Test
-    fun aRefusedStreamAddressIsForgottenInEveryQuality() {
-        var now = 0L
-        val cache = StreamCache(1_000) { now }
-        fun info(url: String) = StreamInfo(url, "audio/webm", 251, null, 1L, isHls = false, userAgent = "")
-        cache.put("a", "auto", info("one"))
-        cache.put("a", "low", info("two"))
-        assertEquals("one", cache.get("a", "auto")?.url)
-        assertEquals("two", cache.latest("a")?.url)
-        cache.forget("a")
-        assertNull(cache.get("a", "auto"))
-        assertNull(cache.get("a", "low"))
-        cache.put("a", "auto", info("three"))
-        now = 1_000
-        assertNull("addresses expire", cache.get("a", "auto"))
-    }
-
-    @Test
     fun streamsUseTheKindOfAddressTheyWereIssuedTo() {
         val v6 = java.net.InetAddress.getByName("2001:db8::1")
         val v4 = java.net.InetAddress.getByName("192.0.2.1")

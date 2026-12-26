@@ -1,6 +1,7 @@
 package app.aeri.mobile.data
 
 import app.aeri.mobile.Track
+import app.aeri.mobile.textOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -55,7 +56,7 @@ object PlaylistCodec {
                                 id = id,
                                 title = title,
                                 artist = o.optString("artist", ""),
-                                album = o.optString("album", "").ifEmpty { null },
+                                album = o.textOrNull("album"),
                                 durationSec = if (o.has("durationSec") && !o.isNull("durationSec")) o.optInt("durationSec") else null,
                                 thumbUrl = o.optString("thumbUrl", "")
                             )

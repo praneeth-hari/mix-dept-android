@@ -18,8 +18,10 @@ import app.aeri.mobile.PlaybackService
 import app.aeri.mobile.RustCore
 import app.aeri.mobile.Shelf
 import app.aeri.mobile.Track
+import app.aeri.mobile.data.SHARED_TRACK_TITLE
 import app.aeri.mobile.data.SecureCookieStore
 import app.aeri.mobile.data.TrackPreferenceEntity
+import app.aeri.mobile.data.isUnnamed
 import app.aeri.mobile.domain.OpenAiCompatibleProvider
 import app.aeri.mobile.domain.SmartShuffle
 import app.aeri.mobile.friendlyError
@@ -128,7 +130,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             onConnected = null
         }, application.mainExecutor)
 
-        viewModelScope.launch { trackIds.collect { loadLyrics() } }
+        // A shared song has no name to look lyrics up by until its details arrive.
+        viewModelScope.launch {
+            state.map { it.track?.id to it.track?.isUnnamed }.distinctUntilChanged().collect { loadLyrics() }
+        }
     }
 
     private val listener = object : Player.Listener {
@@ -212,18 +217,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (tracks.isNotEmpty()) play(if (shuffle) tracks.random() else tracks.first(), tracks, shuffle)
     }
 
-    /** Plays a shared link. Radio starts with the shared song itself, which also gives its details. */
+    /** Plays a shared link at once. The playback service names an unknown song when it knows more. */
     fun playShared(videoId: String) {
-        viewModelScope.launch {
-            val found = try {
-                RustCore.radio(videoId).takeIf { it.firstOrNull()?.id == videoId }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            playAll(found ?: listOf(Track(videoId, "Shared song", "")))
-        }
+        viewModelScope.launch { play(app.library.findTrack(videoId) ?: Track(videoId, SHARED_TRACK_TITLE, "")) }
     }
 
     fun startRadio(track: Track?, playlistId: String = "") {
@@ -359,6 +355,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val track = state.value.track
         lyrics.value = LyricsUi()
         if (track == null) return
+        if (track.isUnnamed) {
+            lyrics.value = LyricsUi(Loadable.Ready(null))
+            return
+        }
         lyricsJob = viewModelScope.launch {
             showLyrics(
                 try {

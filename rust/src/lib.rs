@@ -152,10 +152,7 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeStreamUrl(
     video_id: JString,
 ) -> jstring {
     let vid = get_str(&mut env, video_id);
-    let res = RUNTIME.block_on(async {
-        let visitor = API.visitor_data(&HTTP).await;
-        innertube::resolve_audio(&HTTP, &vid, &visitor).await
-    });
+    let res = RUNTIME.block_on(API.stream(&HTTP, &vid, "auto"));
     make_jstring(&mut env, to_json_response(res))
 }
 
@@ -168,11 +165,17 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeStreamUrlWithQuality(
 ) -> jstring {
     let vid = get_str(&mut env, video_id);
     let q = get_str(&mut env, quality);
-    let res = RUNTIME.block_on(async {
-        let visitor = API.visitor_data(&HTTP).await;
-        innertube::resolve_audio_with_quality(&HTTP, &vid, &visitor, &q).await
-    });
+    let res = RUNTIME.block_on(API.stream(&HTTP, &vid, &q));
     make_jstring(&mut env, to_json_response(res))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeRejectSession(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jni::sys::jlong,
+) {
+    API.reject_session(session.max(0) as u64);
 }
 
 #[no_mangle]
@@ -227,11 +230,6 @@ pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeSetRegion(
 ) {
     let r = get_str(&mut env, region);
     API.set_region(&r);
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_aeri_mobile_RustCore_nativeForgetVisitor(_env: JNIEnv, _class: JClass) {
-    API.forget_visitor();
 }
 
 #[no_mangle]

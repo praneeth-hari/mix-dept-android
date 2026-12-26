@@ -85,7 +85,9 @@ data class StreamInfo(
     val durationMs: Long,
     val loudnessDb: Float? = null,
     val isHls: Boolean,
-    val userAgent: String
+    val userAgent: String,
+    /** Number of the visitor session the address was issued to. */
+    val session: Long = 0L
 )
 
 data class LyricWord(
@@ -106,6 +108,10 @@ data class LyricsData(
     val lines: List<LyricLine>
 )
 
+/** Text that may be missing. Android's optString turns a JSON null into the word "null". */
+internal fun JSONObject.textOrNull(key: String): String? =
+    if (isNull(key)) null else optString(key, "").ifEmpty { null }
+
 internal object RustJsonParser {
     fun unwrap(raw: String): JSONObject {
         val root = JSONObject(raw)
@@ -123,7 +129,8 @@ internal object RustJsonParser {
         durationMs = d.optLong("duration_ms", 0L),
         loudnessDb = if (d.isNull("loudness_db")) null else d.optDouble("loudness_db").toFloat(),
         isHls = d.optBoolean("is_hls", false),
-        userAgent = d.optString("user_agent", "")
+        userAgent = d.optString("user_agent", ""),
+        session = d.optLong("session", 0L)
     )
 
     inline fun <T> JSONArray?.mapObjects(transform: (JSONObject) -> T): List<T> {
@@ -131,24 +138,21 @@ internal object RustJsonParser {
         return List(source.length()) { transform(source.getJSONObject(it)) }
     }
 
-    private fun JSONObject.text(key: String): String? =
-        if (isNull(key)) null else optString(key, "").ifEmpty { null }
-
     fun parseArtists(array: JSONArray?): List<ArtistRef> =
-        array.mapObjects { ArtistRef(it.getString("name"), it.text("id")) }
+        array.mapObjects { ArtistRef(it.getString("name"), it.textOrNull("id")) }
 
     fun parseTarget(obj: JSONObject?): BrowseTarget? =
-        obj?.let { BrowseTarget(it.getString("id"), it.text("params")) }
+        obj?.let { BrowseTarget(it.getString("id"), it.textOrNull("params")) }
 
     fun parseTrack(obj: JSONObject): Track = Track(
         id = obj.getString("id"),
         title = obj.getString("title"),
         artist = obj.optString("artist", ""),
-        album = obj.text("album"),
+        album = obj.textOrNull("album"),
         durationSec = if (obj.isNull("duration_sec")) null else obj.optInt("duration_sec"),
         thumbUrl = obj.optString("thumb_url", ""),
         artists = parseArtists(obj.optJSONArray("artists")),
-        albumId = obj.text("album_id")
+        albumId = obj.textOrNull("album_id")
     )
 
     fun parseCard(obj: JSONObject): Card = Card(
@@ -157,7 +161,7 @@ internal object RustJsonParser {
         subtitle = obj.optString("subtitle", ""),
         kind = obj.optString("kind", "playlist"),
         thumbUrl = obj.optString("thumb_url", ""),
-        params = obj.text("params"),
+        params = obj.textOrNull("params"),
         color = if (obj.isNull("color")) null else obj.optLong("color")
     )
 
@@ -180,7 +184,7 @@ internal object RustJsonParser {
         thumbUrl = data.optString("thumb_url", ""),
         tracks = data.optJSONArray("tracks").mapObjects(::parseTrack),
         shelves = data.optJSONArray("shelves").mapObjects(::parseShelf),
-        radioPlaylistId = data.text("radio_playlist_id"),
+        radioPlaylistId = data.textOrNull("radio_playlist_id"),
         meta = data.optString("meta", ""),
         detail = data.optString("detail", ""),
         description = data.optString("description", ""),
@@ -192,7 +196,7 @@ internal object RustJsonParser {
         val codes = data.optJSONArray("countries")
         return ChartsData(
             countries = List(codes?.length() ?: 0) { codes!!.getString(it) },
-            selected = data.text("selected"),
+            selected = data.textOrNull("selected"),
             shelves = data.optJSONArray("shelves").mapObjects(::parseShelf)
         )
     }
@@ -214,10 +218,10 @@ object RustCore {
     external fun nativeCharts(country: String): String
     external fun nativeRelated(videoId: String): String
     external fun nativeSetRegion(region: String)
-    external fun nativeForgetVisitor()
     external fun nativeRadio(videoId: String, playlistId: String): String
     external fun nativeStreamUrl(videoId: String): String
     external fun nativeStreamUrlWithQuality(videoId: String, quality: String): String
+    external fun nativeRejectSession(session: Long)
     external fun nativeLyrics(title: String, artist: String, album: String, durationSec: Int): String
 
     private fun unwrap(raw: String): JSONObject = RustJsonParser.unwrap(raw)
@@ -264,15 +268,18 @@ object RustCore {
     private fun shelves(arr: JSONArray): List<Shelf> =
         List(arr.length()) { RustJsonParser.parseShelf(arr.getJSONObject(it)) }
 
-    private val streams = StreamCache()
+    private val streams = StreamSource(
+        resolve = { videoId, quality ->
+            val raw = if (quality == "auto") nativeStreamUrl(videoId) else nativeStreamUrlWithQuality(videoId, quality)
+            parseStreamInfo(unwrap(raw).getJSONObject("data"))
+        },
+        rejectSession = ::nativeRejectSession
+    )
 
     fun invalidateStreamCache(videoId: String) = streams.forget(videoId)
 
-    /** After a refusal: every address issued to this visitor is suspect, so start over as a new one. */
-    fun renewStreams() {
-        streams.clear()
-        nativeForgetVisitor()
-    }
+    /** Call when YouTube answered a stream request with 403. */
+    fun onStreamRefused(url: String?, playingId: String) = streams.refused(url, playingId)
 
     /** The most recently resolved stream of a track, whatever its quality. */
     fun getCachedStream(videoId: String): StreamInfo? = streams.latest(videoId)
@@ -282,14 +289,8 @@ object RustCore {
     @Volatile
     var preferredQuality: String = "auto"
 
-    fun streamUrlBlocking(videoId: String, quality: String = preferredQuality): StreamInfo {
-        streams.get(videoId, quality)?.let { return it }
-        val raw = if (quality == "auto") nativeStreamUrl(videoId) else nativeStreamUrlWithQuality(videoId, quality)
-        val d = unwrap(raw).getJSONObject("data")
-        val info = parseStreamInfo(d)
-        streams.put(videoId, quality, info)
-        return info
-    }
+    fun streamUrlBlocking(videoId: String, quality: String = preferredQuality): StreamInfo =
+        streams.get(videoId, quality)
 
     suspend fun streamUrl(videoId: String): StreamInfo = withContext(Dispatchers.IO) {
         streamUrlBlocking(videoId)

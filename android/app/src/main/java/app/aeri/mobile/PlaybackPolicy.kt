@@ -1,6 +1,7 @@
 package app.aeri.mobile
 
 import androidx.media3.common.MimeTypes
+import kotlin.math.abs
 import kotlin.math.min
 
 enum class PlaybackFailureAction {
@@ -10,8 +11,38 @@ enum class PlaybackFailureAction {
     FATAL
 }
 
+/**
+ * Counts refused (403) attempts at a track. Reaching the ready state does not reset it, because the
+ * start of a track can come from the cache; only another track or real progress does.
+ */
+class RefusalCounter {
+    private var trackId: String? = null
+    private var positionMs = 0L
+    private var count = 0
+
+    /** Returns how many attempts at this spot were refused before this one. */
+    fun next(trackId: String, positionMs: Long): Int {
+        if (trackId != this.trackId || abs(positionMs - this.positionMs) >= PROGRESS_MS) count = 0
+        this.trackId = trackId
+        this.positionMs = positionMs
+        return count++
+    }
+
+    /** After giving up, so the listener can try again by hand. */
+    fun reset() {
+        count = 0
+    }
+
+    private companion object {
+        const val PROGRESS_MS = 10_000L
+    }
+}
+
 object PlaybackPolicy {
     const val DEFAULT_MAX_RETRIES = 3
+
+    /** A refused address stays refused, so loading it again only delays getting a new one. */
+    fun mayRepeatRequest(httpStatusCode: Int?): Boolean = httpStatusCode != 403
 
     fun resolveTargetMimeType(isHls: Boolean): String? =
         if (isHls) MimeTypes.APPLICATION_M3U8 else null

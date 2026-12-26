@@ -21,7 +21,9 @@ class MainActivity : ComponentActivity() {
         // After a rotation the same intent comes back, so remember which link was already opened.
         // A restored activity can also be started by a new link, which still has to open.
         handledLink = savedInstanceState?.getString(HANDLED_LINK)
-        pendingDeepLink = intent?.data?.takeIf { it.toString() != handledLink }
+        // The recent apps list also starts the app with its last link, long after that was opened.
+        val fromRecents = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        pendingDeepLink = intent.data?.takeIf { !fromRecents && it.toString() != handledLink }
         setContent {
             MixDeptRoot(pendingDeepLink) {
                 handledLink = pendingDeepLink?.toString()

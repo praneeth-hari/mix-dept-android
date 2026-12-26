@@ -20,6 +20,9 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
+/** A shared link carries only the song's ID, so an unknown song gets this name until its real one is saved. */
+const val SHARED_TRACK_TITLE = "Shared Track"
+
 @Entity(tableName = "tracks")
 data class TrackEntity(
     @PrimaryKey val id: String,
@@ -35,16 +38,24 @@ data class TrackEntity(
     @ColumnInfo(name = "artists_json") val artistsJson: String? = null,
     @ColumnInfo(name = "album_id") val albumId: String? = null
 ) {
-    /** Keeps details already known when a newer copy of the track arrives without them. */
-    fun filledFrom(old: TrackEntity?): TrackEntity = if (old == null) this else copy(
-        artist = artist.ifBlank { old.artist },
-        album = album ?: old.album,
-        durationSec = durationSec ?: old.durationSec,
-        thumbUrl = thumbUrl.ifBlank { old.thumbUrl },
-        localUri = localUri ?: old.localUri,
-        artistsJson = artistsJson ?: old.artistsJson,
-        albumId = albumId ?: old.albumId
-    )
+    /**
+     * Keeps details already known when a newer copy of the track arrives without them. An unnamed
+     * shared track adds nothing to a known one.
+     */
+    fun filledFrom(old: TrackEntity?): TrackEntity = when {
+        old == null -> this
+        title == SHARED_TRACK_TITLE && artist.isBlank() -> old
+        else -> copy(
+            artist = artist.ifBlank { old.artist },
+            // Versions up to 0.1.2 saved a missing album as the word "null".
+            album = album ?: old.album.takeUnless { it == "null" },
+            durationSec = durationSec ?: old.durationSec,
+            thumbUrl = thumbUrl.ifBlank { old.thumbUrl },
+            localUri = localUri ?: old.localUri,
+            artistsJson = artistsJson ?: old.artistsJson,
+            albumId = albumId ?: old.albumId
+        )
+    }
 }
 
 @Entity(
@@ -228,11 +239,17 @@ interface LibraryDao {
     @Query("SELECT * FROM tracks WHERE id IN (:ids)")
     suspend fun getTracks(ids: List<String>): List<TrackEntity>
 
+    @Query("SELECT * FROM tracks WHERE id = :trackId")
+    suspend fun findTrack(trackId: String): TrackEntity?
+
+    /** Saves each track without losing details that are already saved. */
     @Transaction
     suspend fun upsertTracks(tracks: List<TrackEntity>) {
-        for (chunk in tracks.distinctBy { it.id }.chunked(500)) {
-            val known = getTracks(chunk.map { it.id }).associateBy { it.id }
-            writeTracks(chunk.map { it.filledFrom(known[it.id]) })
+        // In parts, because older Android versions allow only 999 values in one query.
+        for (part in tracks.chunked(500)) {
+            val merged = getTracks(part.map { it.id }.distinct()).associateByTo(LinkedHashMap()) { it.id }
+            for (track in part) merged[track.id] = track.filledFrom(merged[track.id])
+            writeTracks(merged.values.toList())
         }
     }
 
