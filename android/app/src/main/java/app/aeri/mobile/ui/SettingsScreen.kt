@@ -273,7 +273,7 @@ fun SettingsScreen(
             item {
                 ListItem(
                     headlineContent = { Text(stringResource(R.string.brand_full_name)) },
-                    supportingContent = { Text("Version 0.1.2 • Jetpack Compose + Media3 + Rust") }
+                    supportingContent = { Text("Version 0.1.2.1 • Jetpack Compose + Media3 + Rust") }
                 )
             }
             item {

@@ -15,6 +15,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -181,10 +182,12 @@ interface LibraryDao {
     @Query("SELECT track_id FROM favorites WHERE track_id = :trackId LIMIT 1")
     suspend fun findFavoriteId(trackId: String): String?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Never REPLACE here: it deletes the old row first, and the cascading foreign keys then delete
+    // the track's favorite, playlist entries and listening history.
+    @Upsert
     suspend fun upsertTrack(track: TrackEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertTracks(tracks: List<TrackEntity>)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
