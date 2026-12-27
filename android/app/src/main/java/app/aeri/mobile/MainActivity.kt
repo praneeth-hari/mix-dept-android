@@ -9,7 +9,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.aeri.mobile.surface.NowPlayingHub
 import app.aeri.mobile.ui.MixDeptRoot
+import kotlinx.coroutines.flow.update
 
 class MainActivity : ComponentActivity() {
     private var pendingDeepLink by mutableStateOf<Uri?>(null)
@@ -30,6 +32,16 @@ class MainActivity : ComponentActivity() {
                 pendingDeepLink = null
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        NowPlayingHub.visibleScreens.update { it + 1 }
+    }
+
+    override fun onStop() {
+        NowPlayingHub.visibleScreens.update { it - 1 }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

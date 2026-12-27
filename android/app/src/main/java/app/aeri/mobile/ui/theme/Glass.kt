@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
@@ -30,6 +31,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /** A recording of what lies behind the glass, so the glass can show it blurred. */
@@ -71,15 +73,19 @@ fun glassRim(): BorderStroke {
     )
 }
 
-/** A pill of glass: what is behind it shows through blurred, and bends at the edges on Android 13+. */
-fun Modifier.liquidGlass(scene: GlassScene?): Modifier = composed {
+/**
+ * A piece of glass, by default a pill: what is behind it shows through blurred, and bends at the
+ * edges on Android 13+. Other shapes also need their [corner]. [tint] is how solid the glass is.
+ */
+fun Modifier.liquidGlass(scene: GlassScene?, shape: Shape = Radius.pill, corner: Dp? = null, tint: Float? = null): Modifier = composed {
     val colors = Mix.colors
     val pane = rememberGraphicsLayer()
     val lens = remember { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(LENS_SHADER) else null }
     var position by remember { mutableStateOf(Offset.Zero) }
-    val tint = colors.surface.copy(
+    val color = colors.surface.copy(
         alpha = when {
-            scene == null -> 0.96f
+            scene == null -> if (tint == null) 0.96f else 0.8f
+            tint != null -> tint
             colors.isDark -> 0.58f
             else -> 0.68f
         }
@@ -89,40 +95,41 @@ fun Modifier.liquidGlass(scene: GlassScene?): Modifier = composed {
         // Its own layer, so scrolling content does not redraw the text on the glass.
         .graphicsLayer()
         .onGloballyPositioned { position = it.positionInRoot() }
-        .clip(Radius.pill)
+        .clip(shape)
         .drawBehind {
             if (scene != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && size.minDimension >= 1f) {
-                pane.renderEffect = paneEffect(12.dp.toPx(), lens, size.width, size.height, 18.dp.toPx())
+                pane.renderEffect = paneEffect(12.dp.toPx(), lens, size.width, size.height, 18.dp.toPx(), corner?.toPx() ?: (size.minDimension / 2))
                 val shift = scene.origin - position
                 pane.record { translate(shift.x, shift.y) { drawLayer(scene.layer) } }
                 drawLayer(pane)
             }
-            drawRect(tint)
+            drawRect(color)
             drawRect(sheen)
         }
-        .border(glassRim(), Radius.pill)
+        .border(glassRim(), shape)
 }
 
 @RequiresApi(Build.VERSION_CODES.S)
-private fun paneEffect(blur: Float, lens: RuntimeShader?, width: Float, height: Float, edge: Float): androidx.compose.ui.graphics.RenderEffect {
+private fun paneEffect(blur: Float, lens: RuntimeShader?, width: Float, height: Float, edge: Float, corner: Float): androidx.compose.ui.graphics.RenderEffect {
     val soft = RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP)
     val effect = if (lens != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         lens.setFloatUniform("size", width, height)
         lens.setFloatUniform("edge", edge)
+        lens.setFloatUniform("radius", corner)
         RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "scene"), soft)
     } else soft
     return effect.asComposeRenderEffect()
 }
 
-/** Near the rim of the pill the scene is pulled inwards, the way a thick edge of glass bends light. */
+/** Near the rim the scene is pulled inwards, the way a thick edge of glass bends light. */
 private const val LENS_SHADER = """
     uniform shader scene;
     uniform float2 size;
     uniform float edge;
+    uniform float radius;
 
     half4 main(float2 at) {
-        float radius = min(size.x, size.y) * 0.5;
-        // The nearest point on the line through the middle of the pill.
+        // The nearest point that is a corner radius away from every side.
         float2 spine = clamp(at, float2(radius), size - float2(radius));
         float2 out_ = at - spine;
         float reach = length(out_);

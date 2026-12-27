@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -19,6 +20,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
@@ -32,9 +34,15 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import app.aeri.mobile.audio.MediaCacheProvider
 import app.aeri.mobile.audio.SoundMapper
 import app.aeri.mobile.audio.SoundProcessor
@@ -69,6 +77,11 @@ import app.aeri.mobile.playback.toMediaItem
 import app.aeri.mobile.playback.toTrack
 import app.aeri.mobile.playback.videoId
 import app.aeri.mobile.playback.withTrack
+import app.aeri.mobile.surface.LargeCoverLoader
+import app.aeri.mobile.surface.NowPlaying
+import app.aeri.mobile.surface.NowPlayingHub
+import app.aeri.mobile.surface.PlaybackCommands
+import app.aeri.mobile.surface.Surfaces
 import app.aeri.mobile.system.AeriWidgetProvider
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -83,6 +96,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.IOException
 import app.aeri.mobile.playback.StreamDns
@@ -130,6 +144,9 @@ class PlaybackService : MediaLibraryService() {
         private const val ROOT_ID = "aeri_root"
         private const val NODE_FAVORITES = "aeri_favorites"
         private const val NODE_RECENT = "aeri_recent"
+
+        private val LikeCommand = SessionCommand("app.aeri.mobile.LIKE", Bundle.EMPTY)
+        private val ShuffleCommand = SessionCommand("app.aeri.mobile.SHUFFLE", Bundle.EMPTY)
 
         fun trackUri(videoId: String): Uri = Uri.parse("$SCHEME://$HOST/$videoId")
         fun videoUri(videoId: String): Uri = Uri.parse("$SCHEME://$VIDEO_HOST/$videoId")
@@ -235,7 +252,66 @@ class PlaybackService : MediaLibraryService() {
 
         mediaLibrarySession = MediaLibrarySession.Builder(this, current, AeriLibraryCallback())
             .setSessionActivity(sessionActivityPendingIntent)
+            .setBitmapLoader(CacheBitmapLoader(LargeCoverLoader(DataSourceBitmapLoader(this))))
             .build()
+        setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_stat_music) })
+        NowPlayingHub.commands = commands
+        surfaces = Surfaces(this, serviceScope, application.mixDept.settings.settings)
+        serviceScope.launch {
+            libraryRepository.favorites.map { list -> list.mapTo(HashSet()) { it.id } }.collect {
+                likedIds = it
+                publish()
+            }
+        }
+    }
+
+    private var surfaces: Surfaces? = null
+    private var likedIds: Set<String> = emptySet()
+    private var shownButtons: List<CommandButton> = emptyList()
+
+    private val commands = object : PlaybackCommands {
+        override fun togglePlay() {
+            val player = current
+            if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) player.pause()
+            else {
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+                player.play()
+            }
+        }
+
+        override fun next() = current.seekToNext()
+        override fun previous() = current.seekToPrevious()
+        override fun seekTo(ms: Long) = current.seekTo(ms)
+
+        override fun toggleLike() {
+            val track = current.currentMediaItem?.toTrack() ?: return
+            application.mixDept.appScope.launch { libraryRepository.toggleFavorite(track) }
+        }
+    }
+
+    /** Tells the notification, the lock screen player and the island what plays now. */
+    private fun publish() {
+        val player = current
+        val track = player.currentMediaItem?.toTrack()
+        NowPlayingHub.state.value = track?.let {
+            NowPlaying(
+                it, player.isPlaying, player.playWhenReady && (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING), it.id in likedIds, player.hasNextMediaItem(), player.currentPosition,
+                player.duration.takeIf { d -> d != C.TIME_UNSET } ?: ((it.durationSec ?: 0) * 1000L)
+            )
+        }
+        val session = mediaLibrarySession ?: return
+        val liked = track != null && track.id in likedIds
+        val buttons = listOf(
+            CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+                .setDisplayName(if (liked) "Remove from Liked" else "Add to Liked").setSessionCommand(LikeCommand).build(),
+            CommandButton.Builder(if (player.shuffleModeEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF)
+                .setDisplayName(if (player.shuffleModeEnabled) "Shuffle is on" else "Shuffle is off").setSessionCommand(ShuffleCommand).build()
+        )
+        if (buttons != shownButtons) {
+            shownButtons = buttons
+            session.setCustomLayout(buttons)
+        }
     }
 
     private fun createDeck(): Deck {
@@ -273,6 +349,10 @@ class PlaybackService : MediaLibraryService() {
 
     /** Follows one player, but only acts while it is the one in use. */
     private inner class SongListener(private val player: Player) : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (this.player === current) publish()
+        }
+
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             if (player !== current) return
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
@@ -447,6 +527,7 @@ class PlaybackService : MediaLibraryService() {
         next.player.pauseAtEndOfMediaItems = PlaybackControls.sleepAtTrackEnd.value
         mediaLibrarySession?.player = next.player
         songChanged(next.player.currentMediaItem, byHand = false)
+        publish()
         playTracker.setDuration(next.player.duration)
     }
 
@@ -498,6 +579,7 @@ class PlaybackService : MediaLibraryService() {
         if (tv.mediaItemCount > 0) tv.prepare()
         volumeAtStart?.let(tv::onVolume)
         Casting.status.value = CastStatus.On(device)
+        publish()
     }
 
     /** The connection outlives this service, so that it can still say goodbye to the TV. */
@@ -529,6 +611,7 @@ class PlaybackService : MediaLibraryService() {
         tv.release()
         volumeAtStart = null
         Casting.status.value = CastStatus.Off
+        publish()
     }
 
     /** The TV reports its volume while it connects, before there is a player to tell. */
@@ -731,6 +814,26 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private inner class AeriLibraryCallback : MediaLibrarySession.Callback {
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+            val base = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            // Other apps can control the music, but not change the library.
+            if (controller.isTrusted || session.isMediaNotificationController(controller)) {
+                base.setAvailableSessionCommands(
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(LikeCommand).add(ShuffleCommand).build()
+                )
+            }
+            return base.setCustomLayout(ImmutableList.copyOf(shownButtons)).build()
+        }
+
+        override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
+            when (customCommand) {
+                LikeCommand -> commands.toggleLike()
+                ShuffleCommand -> current.shuffleModeEnabled = !current.shuffleModeEnabled
+                else -> return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
@@ -900,6 +1003,9 @@ class PlaybackService : MediaLibraryService() {
             networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
         } catch (_: Exception) {
         }
+        surfaces?.close()
+        NowPlayingHub.commands = null
+        NowPlayingHub.state.value = null
         record(playTracker.moveTo(null, false))
         mediaLibrarySession?.player?.let(::saveProgress)
         serviceScope.cancel()
