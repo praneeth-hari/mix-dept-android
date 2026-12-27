@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -19,6 +20,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
@@ -32,9 +34,15 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import app.aeri.mobile.audio.MediaCacheProvider
 import app.aeri.mobile.audio.SoundMapper
 import app.aeri.mobile.audio.SoundProcessor
@@ -45,7 +53,10 @@ import app.aeri.mobile.cast.CastPlayer
 import app.aeri.mobile.cast.CastSource
 import app.aeri.mobile.cast.CastStatus
 import app.aeri.mobile.cast.Casting
+import app.aeri.mobile.cast.Dlna
+import app.aeri.mobile.cast.DlnaConnection
 import app.aeri.mobile.cast.MediaRelay
+import app.aeri.mobile.cast.TvConnection
 import app.aeri.mobile.data.AppSettings
 import app.aeri.mobile.data.LibraryRepository
 import app.aeri.mobile.data.TrackPreferenceEntity
@@ -66,6 +77,11 @@ import app.aeri.mobile.playback.toMediaItem
 import app.aeri.mobile.playback.toTrack
 import app.aeri.mobile.playback.videoId
 import app.aeri.mobile.playback.withTrack
+import app.aeri.mobile.surface.LargeCoverLoader
+import app.aeri.mobile.surface.NowPlaying
+import app.aeri.mobile.surface.NowPlayingHub
+import app.aeri.mobile.surface.PlaybackCommands
+import app.aeri.mobile.surface.Surfaces
 import app.aeri.mobile.system.AeriWidgetProvider
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -80,10 +96,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.IOException
 import app.aeri.mobile.playback.StreamDns
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
@@ -127,6 +145,9 @@ class PlaybackService : MediaLibraryService() {
         private const val NODE_FAVORITES = "aeri_favorites"
         private const val NODE_RECENT = "aeri_recent"
 
+        private val LikeCommand = SessionCommand("app.aeri.mobile.LIKE", Bundle.EMPTY)
+        private val ShuffleCommand = SessionCommand("app.aeri.mobile.SHUFFLE", Bundle.EMPTY)
+
         fun trackUri(videoId: String): Uri = Uri.parse("$SCHEME://$HOST/$videoId")
         fun videoUri(videoId: String): Uri = Uri.parse("$SCHEME://$VIDEO_HOST/$videoId")
     }
@@ -158,7 +179,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 val videoId = uri.lastPathSegment
                     ?: throw IOException("Missing videoId in URI: $uri")
-                val quality = when (currentSettings.audioQuality) {
+                val quality = if (uri.wantsAac) "standard" else when (currentSettings.audioQuality) {
                     app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
                     app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
                     else -> "auto"
@@ -190,8 +211,8 @@ class PlaybackService : MediaLibraryService() {
             .setUpstreamDataSourceFactory(resolvingFactory)
             // Each quality is a different file, so bytes of one must never continue another.
             .setCacheKeyFactory { spec ->
-                val quality = currentSettings.audioQuality
-                spec.uri.toString() + if (quality == app.aeri.mobile.data.AudioQuality.LOW_DATA || quality == app.aeri.mobile.data.AudioQuality.STANDARD) "#${quality.name}" else ""
+                val quality = if (spec.uri.wantsAac) app.aeri.mobile.data.AudioQuality.STANDARD else currentSettings.audioQuality
+                spec.uri.buildUpon().clearQuery().build().toString() + if (quality == app.aeri.mobile.data.AudioQuality.LOW_DATA || quality == app.aeri.mobile.data.AudioQuality.STANDARD) "#${quality.name}" else ""
             }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
@@ -231,7 +252,66 @@ class PlaybackService : MediaLibraryService() {
 
         mediaLibrarySession = MediaLibrarySession.Builder(this, current, AeriLibraryCallback())
             .setSessionActivity(sessionActivityPendingIntent)
+            .setBitmapLoader(CacheBitmapLoader(LargeCoverLoader(DataSourceBitmapLoader(this))))
             .build()
+        setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_stat_music) })
+        NowPlayingHub.commands = commands
+        surfaces = Surfaces(this, serviceScope, application.mixDept.settings.settings)
+        serviceScope.launch {
+            libraryRepository.favorites.map { list -> list.mapTo(HashSet()) { it.id } }.collect {
+                likedIds = it
+                publish()
+            }
+        }
+    }
+
+    private var surfaces: Surfaces? = null
+    private var likedIds: Set<String> = emptySet()
+    private var shownButtons: List<CommandButton> = emptyList()
+
+    private val commands = object : PlaybackCommands {
+        override fun togglePlay() {
+            val player = current
+            if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) player.pause()
+            else {
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+                player.play()
+            }
+        }
+
+        override fun next() = current.seekToNext()
+        override fun previous() = current.seekToPrevious()
+        override fun seekTo(ms: Long) = current.seekTo(ms)
+
+        override fun toggleLike() {
+            val track = current.currentMediaItem?.toTrack() ?: return
+            application.mixDept.appScope.launch { libraryRepository.toggleFavorite(track) }
+        }
+    }
+
+    /** Tells the notification, the lock screen player and the island what plays now. */
+    private fun publish() {
+        val player = current
+        val track = player.currentMediaItem?.toTrack()
+        NowPlayingHub.state.value = track?.let {
+            NowPlaying(
+                it, player.isPlaying, player.playWhenReady && (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING), it.id in likedIds, player.hasNextMediaItem(), player.currentPosition,
+                player.duration.takeIf { d -> d != C.TIME_UNSET } ?: ((it.durationSec ?: 0) * 1000L)
+            )
+        }
+        val session = mediaLibrarySession ?: return
+        val liked = track != null && track.id in likedIds
+        val buttons = listOf(
+            CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+                .setDisplayName(if (liked) "Remove from Liked" else "Add to Liked").setSessionCommand(LikeCommand).build(),
+            CommandButton.Builder(if (player.shuffleModeEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF)
+                .setDisplayName(if (player.shuffleModeEnabled) "Shuffle is on" else "Shuffle is off").setSessionCommand(ShuffleCommand).build()
+        )
+        if (buttons != shownButtons) {
+            shownButtons = buttons
+            session.setCustomLayout(buttons)
+        }
     }
 
     private fun createDeck(): Deck {
@@ -269,6 +349,10 @@ class PlaybackService : MediaLibraryService() {
 
     /** Follows one player, but only acts while it is the one in use. */
     private inner class SongListener(private val player: Player) : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (this.player === current) publish()
+        }
+
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             if (player !== current) return
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
@@ -443,6 +527,7 @@ class PlaybackService : MediaLibraryService() {
         next.player.pauseAtEndOfMediaItems = PlaybackControls.sleepAtTrackEnd.value
         mediaLibrarySession?.player = next.player
         songChanged(next.player.currentMediaItem, byHand = false)
+        publish()
         playTracker.setDuration(next.player.duration)
     }
 
@@ -450,10 +535,18 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun castTo(device: CastDevice) {
         castOff()
         Casting.status.value = CastStatus.Connecting(device)
-        // Outlives this service, so that it can still say goodbye to the TV.
-        val connection = CastConnection(device, application.mixDept.appScope) { event -> serviceScope.launch { onCastEvent(device, event) } }
+        var connection = connectionTo(device, device)
         val relay = try {
-            connection.open()
+            try {
+                connection.open()
+            } catch (e: IOException) {
+                // A typed address may as well belong to a TV without Chromecast.
+                if (device.description != null) throw e
+                connection.close()
+                val port = if (device.port == CastDevice.DEFAULT_PORT) Dlna.SEARCH_PORT else device.port
+                connection = connectionTo(withContext(Dispatchers.IO) { Dlna.deviceAt(device.host, port) } ?: throw e, device)
+                connection.open()
+            }
             MediaRelay(connection.localAddress ?: throw IOException("Not connected"), soundSource)
         } catch (e: CancellationException) {
             connection.close()
@@ -470,7 +563,7 @@ class PlaybackService : MediaLibraryService() {
         crossfader.forget()
         val phone = deck.player
         val order = if (phone.shuffleModeEnabled) crossfader.playOrder(phone).toList() else (0 until phone.mediaItemCount).toList()
-        val tv = CastPlayer(this, connection, relay, ::castSource, { RustCore.invalidateStreamCache(it.mediaId) }, application.mixDept.messages::show)
+        val tv = CastPlayer(this, connection, relay, { castSource(it, aac = connection is DlnaConnection) }, { RustCore.invalidateStreamCache(it.mediaId) }, application.mixDept.messages::show)
         if (order.isNotEmpty()) {
             tv.setMediaItems(order.map { phone.getMediaItemAt(it).withoutVideo() }, order.indexOf(phone.currentMediaItemIndex), phone.currentPosition)
         }
@@ -486,6 +579,14 @@ class PlaybackService : MediaLibraryService() {
         if (tv.mediaItemCount > 0) tv.prepare()
         volumeAtStart?.let(tv::onVolume)
         Casting.status.value = CastStatus.On(device)
+        publish()
+    }
+
+    /** The connection outlives this service, so that it can still say goodbye to the TV. */
+    private fun connectionTo(device: CastDevice, chosen: CastDevice): TvConnection {
+        val scope = application.mixDept.appScope
+        val onEvent = { event: CastEvent -> serviceScope.launch { onCastEvent(chosen, event) }; Unit }
+        return if (device.description != null) DlnaConnection(device, scope, onEvent) else CastConnection(device, scope, onEvent)
     }
 
     /** Back to this phone, paused at the same place, because nobody expects sudden sound from it. */
@@ -510,6 +611,7 @@ class PlaybackService : MediaLibraryService() {
         tv.release()
         volumeAtStart = null
         Casting.status.value = CastStatus.Off
+        publish()
     }
 
     /** The TV reports its volume while it connects, before there is a player to tell. */
@@ -530,12 +632,16 @@ class PlaybackService : MediaLibraryService() {
 
     private fun MediaItem.withoutVideo(): MediaItem = if (videoId == null) this else toTrack()?.let { withTrack(it, videoId = null) } ?: this
 
-    private fun castSource(item: MediaItem): CastSource {
+    /** True for the version of a song that every TV understands. */
+    private val Uri.wantsAac get() = isHierarchical && scheme == SCHEME && getQueryParameter("format") == "aac"
+
+    /** @param aac for TVs that may not know the newer Opus format */
+    private fun castSource(item: MediaItem, aac: Boolean): CastSource {
         item.localUri?.let { local ->
             val uri = Uri.parse(local)
             return CastSource(uri, contentResolver.getType(uri) ?: "audio/mpeg")
         }
-        val quality = when (currentSettings.audioQuality) {
+        val quality = if (aac) "standard" else when (currentSettings.audioQuality) {
             app.aeri.mobile.data.AudioQuality.LOW_DATA -> "low"
             app.aeri.mobile.data.AudioQuality.STANDARD -> "standard"
             else -> "auto"
@@ -543,7 +649,7 @@ class PlaybackService : MediaLibraryService() {
         val stream = RustCore.streamUrlBlocking(item.mediaId, quality)
         // A playlist of live pieces, whose addresses the TV could not open.
         if (stream.isHls) throw IOException("Can't relay HLS")
-        return CastSource(trackUri(item.mediaId), stream.mimeType.substringBefore(';').ifBlank { "audio/mp4" })
+        return CastSource(trackUri(item.mediaId).let { if (aac) it.buildUpon().appendQueryParameter("format", "aac").build() else it }, stream.mimeType.substringBefore(';').ifBlank { "audio/mp4" })
     }
 
     /** A broken video must not stop the music. */
@@ -708,6 +814,26 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private inner class AeriLibraryCallback : MediaLibrarySession.Callback {
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+            val base = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            // Other apps can control the music, but not change the library.
+            if (controller.isTrusted || session.isMediaNotificationController(controller)) {
+                base.setAvailableSessionCommands(
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(LikeCommand).add(ShuffleCommand).build()
+                )
+            }
+            return base.setCustomLayout(ImmutableList.copyOf(shownButtons)).build()
+        }
+
+        override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
+            when (customCommand) {
+                LikeCommand -> commands.toggleLike()
+                ShuffleCommand -> current.shuffleModeEnabled = !current.shuffleModeEnabled
+                else -> return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
@@ -877,6 +1003,9 @@ class PlaybackService : MediaLibraryService() {
             networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
         } catch (_: Exception) {
         }
+        surfaces?.close()
+        NowPlayingHub.commands = null
+        NowPlayingHub.state.value = null
         record(playTracker.moveTo(null, false))
         mediaLibrarySession?.player?.let(::saveProgress)
         serviceScope.cancel()

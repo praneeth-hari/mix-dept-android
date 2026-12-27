@@ -71,6 +71,8 @@ data class AppSettings(
     val artworkBackdrop: Boolean = true,
     val animatedBackdrop: Boolean = true,
     val glassEffects: Boolean = true,
+    val lockScreenPlayer: Boolean = false,
+    val musicIsland: Boolean = false,
     val compactMode: Boolean = false,
     val hapticFeedback: Boolean = true,
     val playerLayout: PlayerLayout = PlayerLayout.STANDARD,
@@ -143,6 +145,8 @@ class SettingsDataStore(private val context: Context) {
         val ARTWORK_BACKDROP = booleanPreferencesKey("artwork_backdrop")
         val ANIMATED_BACKDROP = booleanPreferencesKey("animated_backdrop")
         val GLASS_EFFECTS = booleanPreferencesKey("glass_effects")
+        val LOCK_SCREEN_PLAYER = booleanPreferencesKey("lock_screen_player")
+        val MUSIC_ISLAND = booleanPreferencesKey("music_island")
         val HIDDEN_HOME_SECTIONS = stringSetPreferencesKey("hidden_home_sections")
         val CONTENT_COUNTRY = stringPreferencesKey("content_country")
         val AUTOPLAY = booleanPreferencesKey("autoplay")
@@ -166,7 +170,7 @@ class SettingsDataStore(private val context: Context) {
         /** Every setting with the type it must have. A wrong type would crash each later start. */
         val types: Map<String, (Any) -> Boolean> = buildMap {
             listOf(AUDIO_QUALITY, THEME_MODE, PLAYER_LAYOUT, AI_ENDPOINT, AI_MODEL, ACCENT_MODE, MOTION, CONTENT_COUNTRY, CUSTOM_EQ, REVERB, LYRICS_SIZE, LYRICS_LANGUAGE).forEach { put(it.name) { v -> v is String } }
-            listOf(WIFI_ONLY, NORMALIZE_VOLUME, EQ_ENABLED, DYNAMIC_COLORS, ALBUM_ART_TINT, COMPACT_MODE, HAPTIC_FEEDBACK, NOTIFICATIONS_ENABLED, ARTWORK_BACKDROP, ANIMATED_BACKDROP, GLASS_EFFECTS, AUTOPLAY, SKIP_SILENCE, RESUME_LONG, MONO, LIMITER, ROMANIZE, HISTORY_PAUSED).forEach { put(it.name) { v -> v is Boolean } }
+            listOf(WIFI_ONLY, NORMALIZE_VOLUME, EQ_ENABLED, DYNAMIC_COLORS, ALBUM_ART_TINT, COMPACT_MODE, HAPTIC_FEEDBACK, NOTIFICATIONS_ENABLED, ARTWORK_BACKDROP, ANIMATED_BACKDROP, GLASS_EFFECTS, LOCK_SCREEN_PLAYER, MUSIC_ISLAND, AUTOPLAY, SKIP_SILENCE, RESUME_LONG, MONO, LIMITER, ROMANIZE, HISTORY_PAUSED).forEach { put(it.name) { v -> v is Boolean } }
             listOf(PLAYBACK_SPEED, BALANCE, CROSSFEED).forEach { put(it.name) { v -> v is Float } }
             listOf(EQ_PRESET, BASS_BOOST, CACHE_LIMIT_MB, CUSTOM_ACCENT, FADE_SECONDS, CROSSFADE_SECONDS).forEach { put(it.name) { v -> v is Int } }
             listOf(LYRICS_OFFSET_MS).forEach { put(it.name) { v -> v is Long } }
@@ -193,6 +197,8 @@ class SettingsDataStore(private val context: Context) {
             artworkBackdrop = p[Keys.ARTWORK_BACKDROP] ?: true,
             animatedBackdrop = p[Keys.ANIMATED_BACKDROP] ?: true,
             glassEffects = p[Keys.GLASS_EFFECTS] ?: true,
+            lockScreenPlayer = p[Keys.LOCK_SCREEN_PLAYER] ?: false,
+            musicIsland = p[Keys.MUSIC_ISLAND] ?: false,
             compactMode = p[Keys.COMPACT_MODE] ?: false,
             hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
             playerLayout = enumOrDefault(p[Keys.PLAYER_LAYOUT], PlayerLayout.STANDARD),
@@ -272,6 +278,8 @@ class SettingsDataStore(private val context: Context) {
         fun setArtworkBackdrop(v: Boolean) { prefs[Keys.ARTWORK_BACKDROP] = v }
         fun setAnimatedBackdrop(v: Boolean) { prefs[Keys.ANIMATED_BACKDROP] = v }
         fun setGlassEffects(v: Boolean) { prefs[Keys.GLASS_EFFECTS] = v }
+        fun setLockScreenPlayer(v: Boolean) { prefs[Keys.LOCK_SCREEN_PLAYER] = v }
+        fun setMusicIsland(v: Boolean) { prefs[Keys.MUSIC_ISLAND] = v }
         fun setHomeSectionHidden(id: String, hidden: Boolean) {
             val current = prefs[Keys.HIDDEN_HOME_SECTIONS] ?: emptySet()
             prefs[Keys.HIDDEN_HOME_SECTIONS] = if (hidden) current + id else current - id

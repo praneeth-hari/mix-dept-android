@@ -73,8 +73,10 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aeri.mobile.BuildConfig
 import app.aeri.mobile.R
@@ -136,7 +138,7 @@ enum class SettingsGroup(val label: String, val detail: String, val icon: ImageV
     CONTENT("Content", "Country, Home sections, hidden songs", Icons.Rounded.Public),
     NETWORK("Network", "Streaming quality, Wi-Fi only", Icons.Rounded.Wifi),
     LIBRARY("Library", "Backup, restore, music on this phone", Icons.Rounded.LibraryMusic),
-    NOTIFICATIONS("Notifications", "Playback controls", Icons.Rounded.Notifications),
+    NOTIFICATIONS("Notification & lock screen", "Media controls, lock screen player, music island", Icons.Rounded.Notifications),
     PRIVACY("Privacy", "History and searches", Icons.Rounded.PrivacyTip),
     STORAGE("Storage", "Streaming cache", Icons.Rounded.SdStorage),
     ACCOUNT("Account", "YouTube Music sign-in", Icons.Rounded.AccountCircle),
@@ -154,6 +156,12 @@ fun SettingsScreen() {
             item { SettingRow("Ask AI", "Describe a mood and get songs", actions.showAi, Icons.Rounded.AutoAwesome) }
             items(SettingsGroup.entries, key = { it.name }) { g ->
                 SettingRow(g.label, g.detail, { actions.nav.open(Route.SettingsGroup(g.name)) }, g.icon)
+            }
+            item(key = "developer") {
+                Text(
+                    stringResource(R.string.developed_by, stringResource(R.string.developer_name)), style = Mix.type.bodySmall, color = Mix.colors.secondary,
+                    textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)
+                )
             }
         }
     }
@@ -177,7 +185,7 @@ fun SettingsGroupScreen(name: String, s: AppSettings) {
                 SettingsGroup.CONTENT -> Content(s)
                 SettingsGroup.NETWORK -> Network(s)
                 SettingsGroup.LIBRARY -> LibrarySettings()
-                SettingsGroup.NOTIFICATIONS -> Notifications()
+                SettingsGroup.NOTIFICATIONS -> Notifications(s)
                 SettingsGroup.PRIVACY -> Privacy(s)
                 SettingsGroup.STORAGE -> Storage(s)
                 SettingsGroup.ACCOUNT -> Account()
@@ -451,14 +459,40 @@ private fun LibrarySettings() {
 }
 
 @Composable
-private fun Notifications() {
+private fun Notifications(s: AppSettings) {
+    val library = LocalActions.current.library
     val context = LocalContext.current
+    // Changes on Android's own page, so look again after coming back.
+    var allowed by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    LifecycleResumeEffect(Unit) {
+        allowed = Settings.canDrawOverlays(context)
+        onPauseOrDispose { }
+    }
     val messages = rememberMessages()
     val on = NotificationManagerCompat.from(context).areNotificationsEnabled()
     SettingRow("Playback notification", if (on) "On. Shows controls on your lock screen." else "Off. Turn it on to control music from your lock screen.", {
         context.openSystemPage(Settings.ACTION_APP_NOTIFICATION_SETTINGS, { messages.show("This phone has no notification settings page.") }) {
             putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
         }
+    })
+    val askPermission = {
+        context.openSystemPage(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, { messages.show("This phone has no page for this permission.") }) {
+            data = Uri.fromParts("package", context.packageName, null)
+        }
+    }
+    SwitchRow("Lock screen player", "A full-screen player in the colors of the song when you lock the phone while music plays. Swipe up to unlock as usual.", s.lockScreenPlayer, { v ->
+        library.updateSettings { it.setLockScreenPlayer(v) }
+        if (v && !allowed) askPermission()
+    })
+    SwitchRow("Music island", "Shows the song around the camera while you use other apps. Tap its lower edge for controls.", s.musicIsland, { v ->
+        library.updateSettings { it.setMusicIsland(v) }
+        if (v && !allowed) askPermission()
+    })
+    if ((s.lockScreenPlayer || s.musicIsland) && !allowed) {
+        SettingRow("Permission needed", "Tap here and allow MIX DEPT to display over other apps. Until then these two stay hidden.", askPermission, Icons.Rounded.Info)
+    }
+    if (s.lockScreenPlayer) SettingRow("Doesn't show up?", "Some phones, like Vivo, Xiaomi and Oppo, also need \"Show on lock screen\" and \"Open new windows in the background\" in the app's permissions.", {
+        context.openSystemPage(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, { messages.show("This phone has no app info page.") }) { data = Uri.fromParts("package", context.packageName, null) }
     })
 }
 
@@ -539,11 +573,17 @@ private val Notices = listOf(
     "reqwest, tokio, serde, jni" to "MIT or Apache License 2.0"
 )
 
+private const val DEVELOPER_PAGE = "https://github.com/praneeth-hari"
+
 @Composable
 private fun About() {
     val context = LocalContext.current
     var font by remember { mutableStateOf<String?>(null) }
     SettingRow(stringResource(R.string.brand_full_name), "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+    SettingRow(stringResource(R.string.developed_by, stringResource(R.string.developer_name)), "See more on GitHub", {
+        // A phone without a browser simply stays here.
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DEVELOPER_PAGE))) }
+    })
     SettingRow("Lyrics", "Provided by LRCLIB")
     Text("Open-source licenses", style = Mix.type.titleMedium, color = Mix.colors.text, modifier = Modifier.padding(start = PagePadding, top = 20.dp, bottom = 4.dp))
     SettingRow("Inter typeface", "SIL Open Font License 1.1. Tap to read.", {

@@ -97,12 +97,14 @@ import app.aeri.mobile.state.Navigator
 import app.aeri.mobile.state.PlayerViewModel
 import app.aeri.mobile.state.Route
 import app.aeri.mobile.state.Tab
+import app.aeri.mobile.surface.NowPlayingHub
 import app.aeri.mobile.ui.components.AddToPlaylistSheet
 import app.aeri.mobile.ui.components.LocalCompactRows
 import app.aeri.mobile.ui.components.LocalCurrentTrackId
 import app.aeri.mobile.ui.components.LocalMusicMoving
 import app.aeri.mobile.ui.components.TrackMenuSheet
 import app.aeri.mobile.ui.components.pressable
+import app.aeri.mobile.ui.player.CastSheet
 import app.aeri.mobile.ui.player.MiniPlayer
 import app.aeri.mobile.ui.player.MiniPlayerHeight
 import app.aeri.mobile.ui.player.PlayerScreen
@@ -289,6 +291,8 @@ fun MixDeptRoot(deepLink: Uri?, onDeepLinkHandled: () -> Unit) {
             adding?.let { AddToPlaylistSheet(it) { adding = null } }
             info?.let { SongInfoSheet(it, playing) { info = null } }
             if (asking) AiSheet { asking = false }
+            val castAsked by NowPlayingHub.castAsked.collectAsStateWithLifecycle()
+            if (castAsked) CastSheet { NowPlayingHub.castAsked.value = false }
             if (signingIn) SignInScreen({ signingIn = false }) { cookie ->
                 signingIn = false
                 library.signIn(cookie)

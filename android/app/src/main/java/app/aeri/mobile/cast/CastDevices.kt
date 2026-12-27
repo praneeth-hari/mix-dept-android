@@ -7,9 +7,13 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.combine
 
-/** A TV or speaker with Chromecast on the same network. */
-data class CastDevice(val name: String, val host: String, val port: Int = DEFAULT_PORT) {
+/**
+ * A TV or speaker on the same network. With a [description] it speaks DLNA and that is the address
+ * of its details, without one it is a Chromecast.
+ */
+data class CastDevice(val name: String, val host: String, val port: Int = DEFAULT_PORT, val description: String? = null) {
     companion object {
         const val DEFAULT_PORT = 8009
 
@@ -39,8 +43,13 @@ object Casting {
 }
 
 /** Devices found on this network, for as long as the flow is collected. */
+fun findDevices(context: Context): Flow<List<CastDevice>> = combine(findCastDevices(context), Dlna.devices()) { chromecasts, others ->
+    // Some TVs can do both. Chromecast is the better way then.
+    chromecasts + others.filter { o -> chromecasts.none { it.host == o.host } }
+}
+
 @Suppress("DEPRECATION") // The replacements need Android 14.
-fun findCastDevices(context: Context): Flow<List<CastDevice>> = callbackFlow {
+internal fun findCastDevices(context: Context): Flow<List<CastDevice>> = callbackFlow {
     val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     val found = LinkedHashMap<String, CastDevice>()
     val waiting = ArrayDeque<NsdServiceInfo>()

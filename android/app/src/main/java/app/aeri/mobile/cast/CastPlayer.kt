@@ -38,7 +38,7 @@ data class CastSource(val uri: Uri, val contentType: String)
 @OptIn(UnstableApi::class)
 class CastPlayer(
     context: Context,
-    private val connection: CastConnection,
+    private val connection: TvConnection,
     private val relay: MediaRelay,
     /** Finds a song's sound. Called in the background; may throw. */
     private val findSource: (MediaItem) -> CastSource,

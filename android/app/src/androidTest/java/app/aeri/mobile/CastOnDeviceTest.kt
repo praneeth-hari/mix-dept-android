@@ -62,6 +62,38 @@ class CastOnDeviceTest {
         }
     }
 
+    /** Fails after every 20,000 bytes, and sometimes does not even open. */
+    private class Shaky(private val real: FileDataSource = FileDataSource()) : androidx.media3.datasource.DataSource by real {
+        private var left = 20_000
+
+        override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+            if (++opened % 3 == 0) throw java.io.IOException("No network")
+            return real.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (left <= 0) throw java.io.IOException("Dropped")
+            return real.read(buffer, offset, minOf(length, left)).also { left -= it }
+        }
+
+        companion object { var opened = 0 }
+    }
+
+    @Test
+    fun aDroppedConnectionDoesNotCutTheSong() {
+        val bytes = ByteArray(90_000) { (it * 11).toByte() }
+        val file = File(context.cacheDir, "relay-shaky.bin").apply { writeBytes(bytes) }
+        val relay = MediaRelay(InetAddress.getLoopbackAddress(), { Shaky() })
+        try {
+            val url = relay.offer("song", Uri.fromFile(file), "audio/mp4")
+            assertArrayEquals(bytes, ask(url).second)
+            assertArrayEquals(bytes.copyOfRange(1_000, 90_000), ask(url, "Range: bytes=1000-").second)
+        } finally {
+            relay.close()
+            file.delete()
+        }
+    }
+
     @Test
     fun aDeviceOnTheNetworkIsFoundByItsName() = runBlocking {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -83,6 +115,43 @@ class CastOnDeviceTest {
             assertEquals(8009, found.first { it.name == "Living room" }.port)
         } finally {
             nsd.unregisterService(listener)
+        }
+    }
+
+    /** Other apps on the network ask the same question, so the pretend TV only answers on this device. */
+    @Test
+    fun aDlnaTvIsFoundByAskingTheWholeNetwork() = runBlocking {
+        val group = InetAddress.getByName("239.255.255.250")
+        val nets = java.net.NetworkInterface.getNetworkInterfaces().toList().filter { n -> n.isUp && !n.isLoopback && n.supportsMulticast() && n.inetAddresses.toList().any { it is java.net.Inet4Address } }
+        val http = java.net.ServerSocket(0)
+        val udp = java.net.MulticastSocket(1900)
+        nets.forEach { udp.joinGroup(java.net.InetSocketAddress(group, 1900), it) }
+        val http1 = kotlin.concurrent.thread {
+            runCatching {
+                while (true) http.accept().use { s ->
+                    s.getInputStream().read(ByteArray(2_000))
+                    val xml = "<root><device><friendlyName>Test LG TV</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>" +
+                        "<controlURL>/c</controlURL></service></serviceList></device></root>"
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${xml.length}\r\n\r\n$xml".toByteArray())
+                }
+            }
+        }
+        val udp1 = kotlin.concurrent.thread {
+            runCatching {
+                while (true) {
+                    val p = java.net.DatagramPacket(ByteArray(2_000), 2_000)
+                    udp.receive(p)
+                    if (!String(p.data, 0, p.length).startsWith("M-SEARCH")) continue
+                    val answer = "HTTP/1.1 200 OK\r\nLOCATION: http://${p.address.hostAddress}:${http.localPort}/d.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n".toByteArray()
+                    udp.send(java.net.DatagramPacket(answer, answer.size, p.socketAddress))
+                }
+            }
+        }
+        try {
+            val found = withTimeout(20_000) { app.aeri.mobile.cast.findDevices(context).first { list -> list.any { it.name == "Test LG TV" } } }
+            assertTrue(found.first { it.name == "Test LG TV" }.description!!.endsWith("/d.xml"))
+        } finally {
+            udp.close(); http.close(); http1.join(1_000); udp1.join(1_000)
         }
     }
 }
