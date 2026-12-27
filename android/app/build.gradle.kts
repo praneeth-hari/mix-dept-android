@@ -13,8 +13,8 @@ android {
         applicationId = "app.aeri.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.2.0-dev4"
+        versionCode = 9
+        versionName = "0.2.0-dev5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
