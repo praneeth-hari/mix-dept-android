@@ -3,4 +3,6 @@
     <string name="brand_full_name">MIX DEPT Music Player</string>
     <string name="shortcut_search">Search</string>
     <string name="shortcut_library">Library</string>
+    <string name="developed_by">Developed by %1$s</string>
+    <string name="developer_name" translatable="false">Hari Praneeth</string>
 </resources>

@@ -73,6 +73,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -154,6 +155,12 @@ fun SettingsScreen() {
             item { SettingRow("Ask AI", "Describe a mood and get songs", actions.showAi, Icons.Rounded.AutoAwesome) }
             items(SettingsGroup.entries, key = { it.name }) { g ->
                 SettingRow(g.label, g.detail, { actions.nav.open(Route.SettingsGroup(g.name)) }, g.icon)
+            }
+            item(key = "developer") {
+                Text(
+                    stringResource(R.string.developed_by, stringResource(R.string.developer_name)), style = Mix.type.bodySmall, color = Mix.colors.secondary,
+                    textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)
+                )
             }
         }
     }
@@ -539,11 +546,17 @@ private val Notices = listOf(
     "reqwest, tokio, serde, jni" to "MIT or Apache License 2.0"
 )
 
+private const val DEVELOPER_PAGE = "https://github.com/praneeth-hari"
+
 @Composable
 private fun About() {
     val context = LocalContext.current
     var font by remember { mutableStateOf<String?>(null) }
     SettingRow(stringResource(R.string.brand_full_name), "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+    SettingRow(stringResource(R.string.developed_by, stringResource(R.string.developer_name)), "See more on GitHub", {
+        // A phone without a browser simply stays here.
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DEVELOPER_PAGE))) }
+    })
     SettingRow("Lyrics", "Provided by LRCLIB")
     Text("Open-source licenses", style = Mix.type.titleMedium, color = Mix.colors.text, modifier = Modifier.padding(start = PagePadding, top = 20.dp, bottom = 4.dp))
     SettingRow("Inter typeface", "SIL Open Font License 1.1. Tap to read.", {
